@@ -61,7 +61,10 @@ The layout, the three workspaces, the panels, the menus and the shortcuts are XM
   immediate (U178). XMALab 3 decodes every frame again. Up to 4 GB is used at
   first; Settings > General, "Keep up to N GB of video frames in memory", lowers
   it on a computer with little memory or raises it for long or large trials.
-  Memory is taken only as frames are visited.
+  While you work, the trial's frames from its start frame to its end frame are
+  read into that memory in the background, so a first pass through the trial is
+  already fast ("Read the trial's frames ... in the background", on by default;
+  it pauses during tracking and other jobs).
 - **Exports and "Denoise Images" run as jobs** with progress, can be stopped, and report what could not be written. "All Trials for External" appears in the File menu as soon as its setting is switched on (XMALab needs a restart). The setting's check box reads "Show File › Export › All Trials for External" (XMALab: "Enable Option ' Export all for external").
 - **Names that cannot be file names are made safe on export**: a trial, camera or video name with `/`, `\`, `:` and the like has those characters replaced by `_` in the names of exported folders and files; a name of `.` or `..` is refused.
 - **A Portal import that fails or is stopped removes what it had written**, and never deletes the downloaded file unless you answered Yes to "delete after import" and the import succeeded. An archive whose entries would land outside the destination folder is refused.

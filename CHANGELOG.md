@@ -4,6 +4,10 @@
 
 - Video frames kept in memory: up to 4 GB at first (was 1 GB), set in
   Settings > General, "Keep up to N GB of video frames in memory".
+- The trial's frames, from its start frame to its end frame, are read into that
+  memory in the background, so scrubbing is smooth from the first pass. It
+  pauses during tracking and other jobs and can be switched off in Settings >
+  General.
 - Settings > General: the check box for File > Export > All Trials for External
   is now labelled with the menu item's name, without a stray quote mark or a
   request to restart (none is needed).

@@ -554,6 +554,10 @@ impl XmaApp {
 
         self.frames
             .apply_cache_setting(self.settings.frame_cache_gb, self.dialogs.is_open());
+        // Paused while a job or a tracking run reads frames itself (ledger U178).
+        self.frames.set_fill_allowed(
+            self.settings.frame_cache_fill && !self.jobs.is_busy() && self.tracking.is_none(),
+        );
         self.frames.sync(
             self.session.doc.as_ref(),
             &self.state,

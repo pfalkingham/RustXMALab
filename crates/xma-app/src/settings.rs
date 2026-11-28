@@ -83,6 +83,10 @@ pub struct UiSettings {
     /// which keeps a value outside [`crate::frames::FRAME_CACHE_GB_RANGE`] within it.
     #[serde(rename = "FrameCacheGB")]
     pub frame_cache_gb: u32,
+    /// Read the active trial's frames from its start frame to its end frame into that
+    /// memory in the background. Not a XMALab 3 setting (parity ledger U178); on by default.
+    #[serde(rename = "FrameCacheFill")]
+    pub frame_cache_fill: bool,
 
     // -- Undistortion ---------------------------------------------------------------------
     #[serde(rename = "UndistortNamingPattern")]
@@ -203,6 +207,7 @@ impl Default for UiSettings {
             recompute_when_saving: false,
             autosave_minutes: crate::saving::DEFAULT_AUTOSAVE_MINUTES,
             frame_cache_gb: crate::frames::DEFAULT_FRAME_CACHE_GB,
+            frame_cache_fill: true,
             undistort_naming_pattern: "%NAMEBASE%%NUMBER%".into(),
             auto_calib_after_reference: true,
             show_advanced_calibration: false,

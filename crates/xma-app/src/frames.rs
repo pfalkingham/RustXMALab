@@ -28,7 +28,9 @@
 //! `camera_view::overlay_calibration` may supply them.
 //!
 //! Videos are opened on a worker thread with [`open_source`] and read through one shared
-//! [`FrameCache`], whose ready callback requests a repaint. While a frame is on its way the
+//! [`FrameCache`], whose ready callback requests a repaint. In marker tracking, each
+//! visible camera's video is also given the active trial's start-to-end frames to read in
+//! the background ([`Frames::set_fill_allowed`], `plan_fill`; ledger U178). While a frame is on its way the
 //! view keeps the previous image. The visual filter (Display Options, "filter images") is applied to a
 //! decoded frame before the views are drawn, not on a worker thread, and during a tracking
 //! run the frame reached is written to its texture before the views are drawn with its
@@ -360,6 +362,15 @@ pub struct Frames {
     /// run reaches is written to its texture on this thread before the views are drawn
     /// with its points ([`Frames::sync`]).
     in_step: bool,
+    /// Background reading of the trial's frames is allowed now: the `FrameCacheFill`
+    /// setting is on and no job or tracking run reads frames ([`Frames::set_fill_allowed`]).
+    fill_allowed: bool,
+    /// The fill list given to each source: the 0-based first and last frame and the budget
+    /// it was given under, so that it is given again only when one of them changes.
+    fill_set: HashMap<SourceId, (usize, usize, usize)>,
+    /// The trial whose frames were last given to fill: when another trial is filled, the
+    /// videos the cameras no longer show are closed, so that their frames make room.
+    fill_trial: Option<usize>,
 }
 
 impl Default for Frames {
@@ -416,6 +427,9 @@ impl Frames {
             handed: Vec::new(),
             video_files: HashMap::new(),
             in_step: false,
+            fill_allowed: false,
+            fill_set: HashMap::new(),
+            fill_trial: None,
         }
     }
 
@@ -494,6 +508,8 @@ impl Frames {
             }
         }
         self.sources.clear();
+        self.fill_set.clear();
+        self.fill_trial = None;
         self.stills.clear();
         self.still_generation += 1;
         if let Some(store) = &self.store {
@@ -674,6 +690,96 @@ impl Frames {
         }
     }
 
+    /// Whether the trial's frames may be read into the frame cache in the background now
+    /// (parity ledger U178): the `FrameCacheFill` setting is on and neither a job nor a
+    /// tracking run is reading frames itself. Off, every fill list is dropped at the
+    /// next [`Frames::sync`]; on again, they are given again.
+    pub fn set_fill_allowed(&mut self, allowed: bool) {
+        self.fill_allowed = allowed;
+    }
+
+    /// Gives each visible camera's video in marker tracking the frames of the active trial
+    /// from its start frame to its end frame to read in the background, beginning at the
+    /// frame shown and going forward, then from the start frame (forward reads suit the
+    /// formats that are slow to seek). Given again only when the source, the range or the
+    /// budget changes, not when the frame shown changes. Ledger U178.
+    fn plan_fill(&mut self, doc: &Document, state: &AppState) {
+        let mut wanted: HashMap<SourceId, ((usize, usize, usize), usize)> = HashMap::new();
+        let trial = state
+            .active_trial
+            .and_then(|t| Some((t, doc.project().trials.get(t)?)));
+        if self.fill_allowed
+            && state.workspace == Workspace::MarkerTracking
+            && let Some((t, trial)) = trial
+            && trial.start_frame >= 1
+            && trial.start_frame <= trial.end_frame
+            && trial.n_frames >= 1
+        {
+            // Another trial: the frames of the videos no camera shows now would hold the
+            // memory the fill needs (a fill never makes room), so those videos are closed.
+            // Going back reads them again, in the background too.
+            if self.fill_trial.is_some_and(|f| f != t) {
+                self.close_sources_not_shown();
+            }
+            self.fill_trial = Some(t);
+            // An end frame beyond the video (a hand-edited project) is taken as its last.
+            let first = trial.start_frame - 1;
+            let last = (trial.end_frame - 1).min(trial.n_frames - 1);
+            let budget = self.cache.budget();
+            for cam in &self.cameras {
+                if let Some(ImageId::Video { files, frame }) = &cam.want
+                    && let Some(SourceSlot::Open(id)) = self.sources.get(&Files::of(files))
+                {
+                    wanted.insert(*id, ((first, last, budget), *frame));
+                }
+            }
+        }
+        let stale: Vec<SourceId> = self
+            .fill_set
+            .keys()
+            .filter(|id| !wanted.contains_key(id))
+            .copied()
+            .collect();
+        for id in stale {
+            self.cache.set_fill(id, []);
+            self.fill_set.remove(&id);
+        }
+        for (id, (key, frame)) in wanted {
+            if self.fill_set.get(&id) == Some(&key) {
+                continue;
+            }
+            let (first, last, _) = key;
+            if first > last {
+                continue;
+            }
+            let from = frame.clamp(first, last);
+            self.cache.set_fill(id, (from..=last).chain(first..from));
+            self.fill_set.insert(id, key);
+        }
+    }
+
+    /// Closes the open videos that no camera shows now; their frames leave the cache.
+    fn close_sources_not_shown(&mut self) {
+        let shown: HashSet<Files> = self
+            .cameras
+            .iter()
+            .filter_map(|c| match &c.want {
+                Some(ImageId::Video { files, .. }) => Some(Files::of(files)),
+                _ => None,
+            })
+            .collect();
+        let cache = &self.cache;
+        let fill_set = &mut self.fill_set;
+        self.sources.retain(|files, slot| match slot {
+            SourceSlot::Open(id) if !shown.contains(files) => {
+                cache.remove_source(*id);
+                fill_set.remove(id);
+                false
+            }
+            _ => true,
+        });
+    }
+
     /// Brings every camera's image up to date with the state. Never blocks.
     pub fn sync(
         &mut self,
@@ -719,6 +825,7 @@ impl Frames {
             self.serve(doc, camera, flip, log);
             self.check_uploaded(camera);
         }
+        self.plan_fill(doc, state);
     }
 
     /// [`Session::video_files`] of `trial` and `camera`, made again only when what it is

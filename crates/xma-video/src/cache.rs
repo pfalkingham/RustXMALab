@@ -55,9 +55,12 @@
 //!   on a worker thread with no lock held, so it may call `request` or `peek`,
 //!   but should not block for long, and must not call `get` on the same source
 //!   (that worker is the one that would serve it).
+//! - [`FrameCache::set_fill`]: the frames of a source to read in the
+//!   background, in order, when nothing else is queued for it (see "Fill"
+//!   below).
 //! - [`FrameCache::set_budget`], [`FrameCache::stats`] ([`CacheStats`]:
-//!   hits, misses, decodes, read-ahead decodes, evictions, read errors, bytes
-//!   and frames held).
+//!   hits, misses, decodes, read-ahead decodes, fill decodes, evictions, read
+//!   errors, bytes and frames held).
 //!
 //! # Behaviour
 //!
@@ -75,6 +78,11 @@
 //!   at most 8 frames, the next [`CacheOptions::read_ahead`] frames in that
 //!   direction are queued behind any requests, limited to half the budget. Any
 //!   other pattern (a jump) cancels queued read-ahead.
+//! - **Fill.** A source's fill list ([`FrameCache::set_fill`]) is read last,
+//!   after its requests and its read-ahead, one frame at a time, so a request
+//!   still waits for at most the one read in progress. A fill read never makes
+//!   room: when the next frame would take the cache over its budget, the rest
+//!   of the list is dropped. Filled frames do not call the callback.
 //! - **Errors.** A failed read is cached for that frame and returned again
 //!   without retrying, until the source is removed. Frames at or beyond the
 //!   source's `readable_frames` fail at once without reaching the worker.
@@ -167,6 +175,8 @@ pub struct CacheStats {
     pub decodes: u64,
     /// Of `decodes`, the reads made for read-ahead.
     pub read_ahead_decodes: u64,
+    /// Of `decodes`, the reads made for the fill list ([`FrameCache::set_fill`]).
+    pub fill_decodes: u64,
     /// Frames dropped to stay within the budget.
     pub evictions: u64,
     /// Reads that failed.
@@ -187,6 +197,17 @@ const HISTORY: usize = 3;
 
 type Key = (SourceId, usize);
 
+/// Why a worker reads a frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Job {
+    /// Asked for with `request` or `get`.
+    Demand,
+    /// Read-ahead in the direction of travel.
+    Ahead,
+    /// The background fill list.
+    Fill,
+}
+
 struct Cached {
     frame: Arc<Frame>,
     bytes: usize,
@@ -200,6 +221,8 @@ struct Slot {
     demand: VecDeque<usize>,
     /// Read-ahead frames, in reading order.
     ahead: VecDeque<usize>,
+    /// Frames to read in the background, in reading order ([`FrameCache::set_fill`]).
+    fill: VecDeque<usize>,
     /// Frames asked for with `request` whose arrival calls the callback.
     notify: HashSet<usize>,
     in_flight: Option<usize>,
@@ -380,17 +403,26 @@ impl State {
         }
     }
 
-    /// The next frame the worker of `id` should read, and whether it is
-    /// read-ahead.
-    fn next_job(&mut self, id: SourceId) -> Option<(usize, bool)> {
+    /// The next frame the worker of `id` should read, and why.
+    fn next_job(&mut self, id: SourceId) -> Option<(usize, Job)> {
+        let room = self.budget.saturating_sub(self.stats.bytes);
         loop {
             let slot = self.sources.get_mut(&id)?;
-            let (n, ahead) = match slot.demand.pop_front() {
-                Some(n) => (n, false),
-                None => (slot.ahead.pop_front()?, true),
+            let (n, job) = if let Some(n) = slot.demand.pop_front() {
+                (n, Job::Demand)
+            } else if let Some(n) = slot.ahead.pop_front() {
+                (n, Job::Ahead)
+            } else {
+                let n = slot.fill.pop_front()?;
+                // A fill read never makes room: stop when the frame would not fit.
+                if slot.frame_bytes > room {
+                    slot.fill.clear();
+                    return None;
+                }
+                (n, Job::Fill)
             };
             if !self.is_done((id, n)) {
-                return Some((n, ahead));
+                return Some((n, job));
             }
         }
     }
@@ -485,6 +517,7 @@ impl FrameCache {
                     frame_bytes,
                     demand: VecDeque::new(),
                     ahead: VecDeque::new(),
+                    fill: VecDeque::new(),
                     notify: HashSet::new(),
                     in_flight: None,
                     history: VecDeque::new(),
@@ -602,6 +635,34 @@ impl FrameCache {
         }
     }
 
+    /// Replaces the frames of `id` to read in the background, read in the order
+    /// given once nothing else is queued for the source; see "Fill" in the module
+    /// documentation. Frames already cached, and frames at or beyond the source's
+    /// readable frames, are skipped. An empty list stops the fill. Unknown
+    /// sources are ignored.
+    pub fn set_fill(&self, id: SourceId, frames: impl IntoIterator<Item = usize>) {
+        let mut st = self.shared.lock();
+        let Some(slot) = st.sources.get(&id) else {
+            return;
+        };
+        if slot.panicked.is_some() {
+            return;
+        }
+        let readable = slot.info.readable_frames;
+        let fill: VecDeque<usize> = frames
+            .into_iter()
+            .filter(|&n| n < readable && !st.is_done((id, n)))
+            .collect();
+        let any = !fill.is_empty();
+        if let Some(slot) = st.sources.get_mut(&id) {
+            slot.fill = fill;
+        }
+        drop(st);
+        if any {
+            self.shared.work.notify_all();
+        }
+    }
+
     /// The budget in bytes.
     pub fn budget(&self) -> usize {
         self.shared.lock().budget
@@ -640,7 +701,7 @@ impl Drop for FrameCache {
 /// or the cache is dropped. The source is dropped when it returns.
 fn worker(shared: Arc<Shared>, id: SourceId, mut source: Box<dyn FrameSource>) {
     loop {
-        let (n, ahead) = {
+        let (n, job) = {
             let mut st = shared.lock();
             loop {
                 if st.shutdown || !st.sources.contains_key(&id) {
@@ -674,13 +735,30 @@ fn worker(shared: Arc<Shared>, id: SourceId, mut source: Box<dyn FrameSource>) {
                 return;
             }
             st.stats.decodes += 1;
-            if ahead {
-                st.stats.read_ahead_decodes += 1;
+            match job {
+                Job::Ahead => st.stats.read_ahead_decodes += 1,
+                Job::Fill => st.stats.fill_decodes += 1,
+                Job::Demand => {}
             }
             let out: FrameResult = match result {
                 Ok(frame) => {
                     let frame = Arc::new(frame);
-                    st.insert(key, Arc::clone(&frame));
+                    // A fill read never makes room. Sources read at the same time can each
+                    // have found room for one frame: a filled frame that no longer fits is
+                    // not kept, and the fill of its source ends, unless someone asked for it
+                    // meanwhile.
+                    let asked = st.waiters.contains_key(&key)
+                        || st.sources.get(&id).is_some_and(|s| s.notify.contains(&n));
+                    if job == Job::Fill
+                        && !asked
+                        && st.stats.bytes + frame_bytes(&frame) > st.budget
+                    {
+                        if let Some(slot) = st.sources.get_mut(&id) {
+                            slot.fill.clear();
+                        }
+                    } else {
+                        st.insert(key, Arc::clone(&frame));
+                    }
                     Ok(frame)
                 }
                 Err(e) => {
@@ -727,6 +805,7 @@ fn reader_panicked(shared: &Shared, id: SourceId, n: usize, payload: &(dyn std::
         slot.panicked = Some(reason.clone());
         let mut frames: Vec<usize> = std::iter::once(n).chain(slot.demand.drain(..)).collect();
         slot.ahead.clear();
+        slot.fill.clear();
         let notify: Vec<usize> = slot.notify.drain().collect();
         frames.extend(notify.iter().copied());
         frames.extend(st.waiters.keys().filter(|k| k.0 == id).map(|k| k.1));

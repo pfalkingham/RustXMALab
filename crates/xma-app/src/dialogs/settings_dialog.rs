@@ -390,6 +390,12 @@ fn general(ui: &mut Ui, s: &mut UiSettings, changed: &mut bool) -> bool {
         }
         ui.label("GB of video frames in memory");
     });
+    setting_check(
+        ui,
+        &mut s.frame_cache_fill,
+        "Read the trial's frames (start to end frame) into memory in the background",
+        changed,
+    );
     choose
 }
 
