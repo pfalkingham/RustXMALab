@@ -78,6 +78,11 @@ pub struct UiSettings {
     /// autosave off. Not a XMALab 3 setting (parity ledger U54); `crate::saving`.
     #[serde(rename = "AutosaveMinutes")]
     pub autosave_minutes: u32,
+    /// Memory kept for decoded video frames, in GB (GiB), shared by all cameras. Not a
+    /// XMALab 3 setting (parity ledger U178); applied at once by [`crate::frames::Frames`],
+    /// which keeps a value outside [`crate::frames::FRAME_CACHE_GB_RANGE`] within it.
+    #[serde(rename = "FrameCacheGB")]
+    pub frame_cache_gb: u32,
 
     // -- Undistortion ---------------------------------------------------------------------
     #[serde(rename = "UndistortNamingPattern")]
@@ -197,6 +202,7 @@ impl Default for UiSettings {
             disable_image_search: false,
             recompute_when_saving: false,
             autosave_minutes: crate::saving::DEFAULT_AUTOSAVE_MINUTES,
+            frame_cache_gb: crate::frames::DEFAULT_FRAME_CACHE_GB,
             undistort_naming_pattern: "%NAMEBASE%%NUMBER%".into(),
             auto_calib_after_reference: true,
             show_advanced_calibration: false,
@@ -767,7 +773,8 @@ mod tests {
         let dir = scratch("one_bad");
         let p = dir.join("settings.json");
         let text = r##"{"FrameAdvance": "x", "RecentFiles": ["/a", "/b"], "Console": true,
-            "AutosaveMinutes": -1, "ColorManual": "#010203", "Unknown": 3}"##;
+            "AutosaveMinutes": -1, "FrameCacheGB": "big", "ColorManual": "#010203",
+            "Unknown": 3}"##;
         std::fs::write(&p, text).unwrap();
         let (s, msg) = UiSettings::load(&p);
         assert_eq!(s.recent_files, vec!["/a".to_owned(), "/b".to_owned()]);
@@ -776,9 +783,11 @@ mod tests {
         let d = UiSettings::default();
         assert_eq!(s.frame_advance, d.frame_advance);
         assert_eq!(s.autosave_minutes, d.autosave_minutes);
+        assert_eq!(s.frame_cache_gb, d.frame_cache_gb);
         let msg = msg.expect("a message");
         assert!(msg.contains("FrameAdvance"), "{msg}");
         assert!(msg.contains("AutosaveMinutes"), "{msg}");
+        assert!(msg.contains("FrameCacheGB"), "{msg}");
         assert!(!msg.contains("RecentFiles"), "{msg}");
         assert!(!msg.contains("Unknown"), "{msg}");
         // The file as it was, beside it.

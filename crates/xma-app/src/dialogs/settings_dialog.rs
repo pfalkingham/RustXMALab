@@ -372,6 +372,24 @@ fn general(ui: &mut Ui, s: &mut UiSettings, changed: &mut bool) -> bool {
         }
         ui.label("minutes (0: off)");
     });
+    // Not in SettingsDialog.ui: the memory for decoded video frames (parity ledger U178).
+    ui.horizontal(|ui| {
+        ui.label("Keep up to");
+        let range = crate::frames::FRAME_CACHE_GB_RANGE;
+        if let Some(v) = form::spin_box(
+            ui,
+            true,
+            i64::from(s.frame_cache_gb),
+            i64::from(*range.start()),
+            i64::from(*range.end()),
+            50.0,
+            "Memory for video frames in GB",
+        ) {
+            s.frame_cache_gb = u32::try_from(v).unwrap_or(crate::frames::DEFAULT_FRAME_CACHE_GB);
+            *changed = true;
+        }
+        ui.label("GB of video frames in memory");
+    });
     choose
 }
 

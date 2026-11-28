@@ -70,8 +70,20 @@ use crate::settings::UiSettings;
 use crate::state::{AppState, Workspace};
 use crate::widgets::image_view::{DisplayImage, ImageStore};
 
-/// Memory for decoded frames: 1 GiB (the cache's default).
-pub const CACHE_BUDGET_BYTES: usize = 1 << 30;
+/// Default memory for decoded frames, in GB (GiB): the `FrameCacheGB` setting
+/// (parity ledger U178).
+pub const DEFAULT_FRAME_CACHE_GB: u32 = 4;
+
+/// The values the `FrameCacheGB` setting may take; one outside is taken as the nearest end.
+pub const FRAME_CACHE_GB_RANGE: std::ops::RangeInclusive<u32> = 1..=256;
+
+/// The cache budget in bytes for the `FrameCacheGB` setting `gb`, kept within
+/// [`FRAME_CACHE_GB_RANGE`].
+#[must_use]
+pub fn frame_cache_bytes(gb: u32) -> usize {
+    let gb = gb.clamp(*FRAME_CACHE_GB_RANGE.start(), *FRAME_CACHE_GB_RANGE.end());
+    usize::try_from(u64::from(gb) << 30).unwrap_or(usize::MAX)
+}
 
 /// Which image a camera wants.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -362,7 +374,7 @@ impl Frames {
     #[must_use]
     pub fn new() -> Self {
         let cache = Arc::new(FrameCache::new(CacheOptions::with_budget(
-            CACHE_BUDGET_BYTES,
+            frame_cache_bytes(DEFAULT_FRAME_CACHE_GB),
         )));
         let repaint: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
         let r = repaint.clone();
@@ -647,6 +659,18 @@ impl Frames {
                 camera,
                 name: u.image_filename.clone(),
             }),
+        }
+    }
+
+    /// Applies the `FrameCacheGB` setting `gb` to the frame cache (parity ledger U178). A
+    /// larger budget applies at once. A smaller one, which drops frames at once, waits while
+    /// `hold_shrink` (the Settings dialog is open): typing 16 over 64 passes through 1, which
+    /// would otherwise throw away all but 1 GB of decoded frames.
+    pub fn apply_cache_setting(&mut self, gb: u32, hold_shrink: bool) {
+        let budget = frame_cache_bytes(gb);
+        let now = self.cache.budget();
+        if budget > now || (budget < now && !hold_shrink) {
+            self.cache.set_budget(budget);
         }
     }
 
@@ -1612,6 +1636,31 @@ fn derive(
 mod tests {
     use super::*;
     use xma_video::Pixels;
+
+    /// The `FrameCacheGB` setting in bytes, out-of-range values kept within the range
+    /// (parity ledger U178).
+    #[test]
+    fn frame_cache_bytes_follow_the_setting_within_its_range() {
+        assert_eq!(frame_cache_bytes(DEFAULT_FRAME_CACHE_GB), 4 << 30);
+        assert_eq!(frame_cache_bytes(1), 1 << 30);
+        assert_eq!(frame_cache_bytes(0), 1 << 30);
+        assert_eq!(frame_cache_bytes(256), 256 << 30);
+        assert_eq!(frame_cache_bytes(u32::MAX), 256 << 30);
+    }
+
+    /// A larger budget applies at once; a smaller one waits while it is held (the Settings
+    /// dialog open), so that typing a value does not drop frames on the way.
+    #[test]
+    fn cache_shrinks_only_when_not_held() {
+        let mut f = Frames::new();
+        assert_eq!(f.cache().budget(), 4 << 30);
+        f.apply_cache_setting(1, true);
+        assert_eq!(f.cache().budget(), 4 << 30);
+        f.apply_cache_setting(16, true);
+        assert_eq!(f.cache().budget(), 16 << 30);
+        f.apply_cache_setting(2, false);
+        assert_eq!(f.cache().budget(), 2 << 30);
+    }
 
     // ----- Review 13 (performance): the hand-over without copies -------------------------
     //

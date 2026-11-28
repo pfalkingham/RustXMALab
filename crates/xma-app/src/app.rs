@@ -552,6 +552,8 @@ impl XmaApp {
             }
         }
 
+        self.frames
+            .apply_cache_setting(self.settings.frame_cache_gb, self.dialogs.is_open());
         self.frames.sync(
             self.session.doc.as_ref(),
             &self.state,

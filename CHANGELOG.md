@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+- Video frames kept in memory: up to 4 GB at first (was 1 GB), set in
+  Settings > General, "Keep up to N GB of video frames in memory".
+- Settings > General: the check box for File > Export > All Trials for External
+  is now labelled with the menu item's name, without a stray quote mark or a
+  request to restart (none is needed).
+
 ## 0.1.0
 
 The first public release.

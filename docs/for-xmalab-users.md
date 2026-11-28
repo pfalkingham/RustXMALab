@@ -57,6 +57,11 @@ The layout, the three workspaces, the panels, the menus and the shortcuts are XM
 - **Several dialogs no longer write on opening or on Cancel** (the rigid-body dialog, the colour chooser, the external-calibration frame).
 - **The look is the toolkit's own, not XMALab's** (U139). Colours, fonts, spacing and standard controls are those of egui, the program's interface toolkit, in its light and dark themes; View › Theme › Follow System follows your operating system's light or dark setting as it changes. What carries meaning is kept: the marker status colours (and the Status Colours dialog), the plots' curve colours, the red, green and blue of axes, the overlay colours in the camera views, and the icons. The active camera view is marked by a grey background of the current theme.
 - **Colour choosers are a colour picker**: a click on a colour swatch (rigid body, event, status colours) opens a picker with a colour field, a hue bar, R, G and B values and the `#rrggbb` field; OK applies, Cancel changes nothing.
+- **Video frames are kept in memory** once shown, so going back to a frame is
+  immediate (U178). XMALab 3 decodes every frame again. Up to 4 GB is used at
+  first; Settings > General, "Keep up to N GB of video frames in memory", lowers
+  it on a computer with little memory or raises it for long or large trials.
+  Memory is taken only as frames are visited.
 - **Exports and "Denoise Images" run as jobs** with progress, can be stopped, and report what could not be written. "All Trials for External" appears in the File menu as soon as its setting is switched on (XMALab needs a restart). The setting's check box reads "Show File › Export › All Trials for External" (XMALab: "Enable Option ' Export all for external").
 - **Names that cannot be file names are made safe on export**: a trial, camera or video name with `/`, `\`, `:` and the like has those characters replaced by `_` in the names of exported folders and files; a name of `.` or `..` is refused.
 - **A Portal import that fails or is stopped removes what it had written**, and never deletes the downloaded file unless you answered Yes to "delete after import" and the import succeeded. An archive whose entries would land outside the destination folder is refused.

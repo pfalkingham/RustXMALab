@@ -149,7 +149,8 @@ impl CacheOptions {
 }
 
 impl Default for CacheOptions {
-    /// 1 GiB, read-ahead 8.
+    /// 1 GiB, read-ahead 8. The program `rustxmalab` sets its own budget (its
+    /// `FrameCacheGB` setting, 4 GiB by default).
     fn default() -> Self {
         CacheOptions::with_budget(1 << 30)
     }
@@ -599,6 +600,11 @@ impl FrameCache {
                 self.shared.work.notify_all();
             }
         }
+    }
+
+    /// The budget in bytes.
+    pub fn budget(&self) -> usize {
+        self.shared.lock().budget
     }
 
     /// Changes the budget, evicting at once if it shrank.
