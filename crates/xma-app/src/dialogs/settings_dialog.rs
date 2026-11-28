@@ -338,7 +338,7 @@ fn general(ui: &mut Ui, s: &mut UiSettings, changed: &mut bool) -> bool {
     setting_check(
         ui,
         &mut s.export_all_enabled,
-        "Enable Option ' Export all for external (requires restart of RustXMALab)",
+        "Show File › Export › All Trials for External",
         changed,
     );
     setting_check(
