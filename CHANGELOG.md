@@ -11,6 +11,10 @@
 - Settings > General: the check box for File > Export > All Trials for External
   is now labelled with the menu item's name, without a stray quote mark or a
   request to restart (none is needed).
+- Projects saved by early versions of XMALab, which do not store a trial's
+  number of frames or recording speed, now open with the frame count and rate
+  of the trial's first video, as XMALab reads them. They opened with no frames
+  before, so nothing in such a trial could be tracked.
 
 ## 0.1.0
 

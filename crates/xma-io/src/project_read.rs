@@ -2002,7 +2002,7 @@ impl Loader<'_, '_> {
                 Some(info) => (info.n_frames, info.fps),
                 None => {
                     self.warnings.push(format!(
-                        "trial '{name}': the file does not store {}; the C++ reads it from {}, which was not opened here (0 used)",
+                        "trial '{name}': the file does not store {}; it is read from {}, which could not be opened (0 used)",
                         if source.n_frames_from_file { "the recording speed" } else { "the frame count" },
                         first.filenames[0]
                     ));

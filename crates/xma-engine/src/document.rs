@@ -102,8 +102,11 @@ pub struct OpenOptions {
 
 /// Reads a project file the one way the engine reads one: with the C++ test of whether a
 /// rigid body's mesh loads ([`mesh_opens`], ledger F18) and the settings of `options`, of
-/// which loading itself reads `DefaultMarkerThreshold` (ledger F19). Videos are not opened
-/// (phase 1), so a trial that stores no frame count gets 0 frames with a warning.
+/// which loading itself reads `DefaultMarkerThreshold` (ledger F19). A trial that stores no
+/// frame count or recording speed (`nbImages`, `recordingSpeed`: XMALab project files of
+/// about 2015) takes them from its first camera's video, as `core/Trial.cpp` does
+/// ([`crate::load_sizes::video_info`]); when that video cannot be opened it gets 0 with a
+/// warning.
 ///
 /// Every caller that opens a project goes through this function (or [`Document::open`]).
 ///
@@ -111,8 +114,11 @@ pub struct OpenOptions {
 /// When the file cannot be read, or an override is refused.
 pub fn read_project(path: &Path, options: &OpenOptions) -> Result<LoadedProject, ReadError> {
     let probe = |p: &str| mesh_opens(p);
+    let dir = path.parent();
+    let compat = options.compat;
+    let video = |v: &xma_model::VideoSource| crate::load_sizes::video_info(v, dir, compat);
     let read = ReadOptions {
-        video_info: None,
+        video_info: Some(&video),
         mesh_loads: Some(&probe),
         base_settings: options.base_settings.clone(),
         overrides: options.overrides.clone(),

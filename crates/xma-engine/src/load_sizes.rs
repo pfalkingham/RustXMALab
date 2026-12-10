@@ -26,17 +26,48 @@ use xma_model::CppCompat;
 use xma_video::VideoCompat;
 use xma_video::open::{OpenOptions as VideoOptions, open_source};
 
-/// The size of the first image of `files` (a video, or an image sequence), if it opens.
-fn video_size(files: &[std::path::PathBuf], compat: CppCompat) -> Option<(u32, u32)> {
-    let options = VideoOptions {
+/// The video readers' options for a project opened with `compat`.
+fn video_options(compat: CppCompat) -> VideoOptions {
+    VideoOptions {
         compat: if compat == CppCompat::XMALAB3 {
             VideoCompat::XMALAB3
         } else {
             VideoCompat::FIXED
         },
         ..VideoOptions::default()
-    };
-    let source = open_source(files, &options).ok()?;
+    }
+}
+
+/// The frame count and rate of a trial's first camera, for a trial whose `<Trial>` element
+/// stores no `nbImages` or `recordingSpeed` (project files of XMALab before about 2016);
+/// the probe of [`xma_io::ReadOptions::video_info`]. `None` when the files do not open, and
+/// the reader then warns and uses 0.
+///
+/// Ported from core/Trial.cpp, Trial::Trial, which opens the first camera's video and
+/// takes `VideoStream::getNbImages` and `getFPS` (an image sequence: one frame per file,
+/// which the reader counts itself). A relative name is taken from the project's folder
+/// `dir`, as the views open it. Both modes: XMALab 3 does the same.
+pub(crate) fn video_info(
+    source: &xma_model::VideoSource,
+    dir: Option<&Path>,
+    compat: CppCompat,
+) -> Option<xma_io::VideoInfo> {
+    let files: Vec<std::path::PathBuf> = source
+        .filenames
+        .iter()
+        .map(|f| crate::tracking::images::resolve_stored_path(dir, f))
+        .collect();
+    let opened = open_source(&files, &video_options(compat)).ok()?;
+    let i = opened.info();
+    Some(xma_io::VideoInfo {
+        n_frames: i32::try_from(i.frame_count).unwrap_or(i32::MAX),
+        fps: i.frame_rate.unwrap_or(0.0),
+    })
+}
+
+/// The size of the first image of `files` (a video, or an image sequence), if it opens.
+fn video_size(files: &[std::path::PathBuf], compat: CppCompat) -> Option<(u32, u32)> {
+    let source = open_source(files, &video_options(compat)).ok()?;
     let i = source.info();
     (i.width > 0 && i.height > 0).then_some((i.width, i.height))
 }
