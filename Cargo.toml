@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "xtask"]
-exclude = ["spikes", "oracle"]
+exclude = ["spikes", "oracle", "patches"]
 
 [workspace.package]
 version = "0.1.0"
@@ -49,6 +49,13 @@ egui_kittest = { version = "0.37", features = ["wgpu", "snapshot"] }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1", features = ["derive"] }
 bytemuck = { version = "1", features = ["derive"] }
+
+# winit 0.30.13 with one fix for macOS: the program aborted when a file dialog was resized or had
+# a file dragged onto it (rust-windowing/winit#3992; RustXMALab issue #1). See patches/README.md.
+# Remove this, and patches/winit-0.30.13, once eframe uses a winit release that has the fix; Cargo
+# warns that the patch "was not used in the crate graph" when eframe moves to another winit.
+[patch.crates-io]
+winit = { path = "patches/winit-0.30.13" }
 
 # Line tables only: backtraces keep file and line, and the 300 test programs link faster and
 # take far less disk than with full debug information. Set `debug = true` to use a debugger.

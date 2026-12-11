@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- macOS: the program no longer quits suddenly when a file dialog (Open, Save,
+  choose files or folder) is resized, or has a file dragged onto it, while it
+  is open.
 - Video frames kept in memory: up to 4 GB at first (was 1 GB), set in
   Settings > General, "Keep up to N GB of video frames in memory".
 - The trial's frames, from its start frame to its end frame, are read into that

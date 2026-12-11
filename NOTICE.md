@@ -298,6 +298,12 @@ GPL-3.0-only program (MIT, Apache-2.0, Zlib, ISC, BSD, Unlicense, Unicode-3.0
 and similar); where a crate offers a choice, a compatible option is taken (for
 `self_cell`, "Apache-2.0 OR GPL-2.0-only", Apache-2.0). The fonts are below.
 
+One crate is built from a modified copy: winit 0.30.13 (Apache-2.0), in
+`patches/winit-0.30.13/`, with one change to
+`src/platform_impl/macos/app_state.rs` that fixes an abort on macOS while a file
+dialog is open. The changed file says so at its top; `patches/README.md`
+describes the change.
+
 ## Programs used at run time, not included
 
 - **FFmpeg** (`ffmpeg` and `ffprobe`). When a video is not in a format the
