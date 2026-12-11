@@ -15,6 +15,10 @@
   number of frames or recording speed, now open with the frame count and rate
   of the trial's first video, as XMALab reads them. They opened with no frames
   before, so nothing in such a trial could be tracked.
+- Export to Blender: the cameras are locked, and each image plane moves only
+  toward or away from its camera (grab it and move it), growing or shrinking to
+  keep filling the view, as in the XROMM Blender tools. Its SID property shows
+  its distance from the camera.
 
 ## 0.1.0
 

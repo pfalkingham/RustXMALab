@@ -7,9 +7,9 @@ Three ways to use it (Blender 4.2 or later):
   1. In Blender: Scripting tab, Open this file, Run Script. The scene is added to the file
      that is open, in a new collection named after the export. Running it again in the same
      file replaces what an earlier run of this export made (every collection, object, camera,
-     mesh, material and action it made carries the custom property "xma_scene" with the
-     export's name; only those are removed, and an object of your own that you put into one
-     of its collections is moved to the scene's top collection, not deleted).
+     mesh, material, node group and action it made carries the custom property "xma_scene"
+     with the export's name; only those are removed, and an object of your own that you put
+     into one of its collections is moved to the scene's top collection, not deleted).
   2. From a shell: blender --python build_scene.py   (opens Blender with the scene built)
   3. Without a window, to save a .blend beside this script:
        blender --background --factory-startup --python build_scene.py -- --save NAME.blend [--pack]
@@ -94,10 +94,19 @@ crates/xma-engine/tests/blender_scene.rs):
   object holds its own as custom properties (xma_width, xma_height, xma_pixel_aspect_x,
   xma_pixel_aspect_y); set the scene's to them before looking through another camera
   (use_camera("Camera2") in this script does it).
+The camera's location, rotation and scale are locked, as XROMM_BlenderTools locks the
+cameras it imports: the calibration fixes them.
 The image plane: a quad whose corners are the image's corners (pixel edges -0.5 and w-0.5,
--0.5 and h-0.5) seen at depth 1, parented to the camera and scaled by its custom property
-"distance" (drivers on its scale): change "distance" to slide it along the view; it keeps
-filling the frame.
+-0.5 and h-0.5) seen at depth 1, a child of the camera with its origin on the camera's
+view axis. As in XROMM_BlenderTools it moves only toward or away from the camera: its
+rotation and scale are locked and held by Limit Rotation and Limit Scale constraints, its x
+and y location in the camera's frame are locked and held at 0 by a Limit Location
+constraint (which also keeps it in front of the camera, beyond its clip start), and
+it is scaled by its distance from the camera, so that it keeps filling the frame
+wherever it is moved along the view (grab it, G, and move it). The scaling is a Geometry
+Nodes modifier, "xma_fill_view" (node group "Camera1_fill_view"): the object's own scale
+stays 1 and its vertices are scaled by its distance from the camera. Its custom properties
+"SID" and "distance" show that distance (driven; setting them changes nothing).
 """
 
 import json
@@ -157,6 +166,7 @@ def remove_previous(name, scene):
         [d for d in bpy.data.cameras if ours(d)] + \
         [d for d in bpy.data.meshes if ours(d)]
     bpy.data.batch_remove([d for d in data if d.users == 0])
+    bpy.data.batch_remove([g for g in bpy.data.node_groups if ours(g) and g.users == 0])
     bpy.data.batch_remove([m for m in bpy.data.materials if ours(m) and m.users == 0])
     return n
 
@@ -236,17 +246,107 @@ def use_camera(name, scene=None):
     r.pixel_aspect_y = float(ob["xma_pixel_aspect_y"])
 
 
-def add_scale_drivers(plane):
-    for axis in range(3):
-        fc = plane.driver_add("scale", axis)
-        drv = fc.driver
-        drv.type = "AVERAGE"
-        var = drv.variables.new()
-        var.name = "distance"
-        var.type = "SINGLE_PROP"
-        var.targets[0].id_type = "OBJECT"
-        var.targets[0].id = plane
-        var.targets[0].data_path = '["distance"]'
+def add_distance_driver(plane, path, near):
+    """A driver that sets the custom property `path` of the plane to its distance from the
+    camera: its depth along the view, -location.z in the camera's frame (its parent), no
+    less than `near` (where the Limit Location constraint holds it). A simple expression,
+    which Blender evaluates without Python, so it runs in a file whose scripts are not
+    trusted. Only a readout: the plane's size comes from plane_node_group."""
+    drv = plane.driver_add(path).driver
+    drv.type = "SCRIPTED"
+    var = drv.variables.new()
+    var.name = "z"
+    var.type = "SINGLE_PROP"
+    var.targets[0].id_type = "OBJECT"
+    var.targets[0].id = plane
+    var.targets[0].data_path = "location[2]"
+    drv.expression = "max(-z, %r)" % near
+
+
+def plane_node_group(name, cam):
+    """A Geometry Nodes group that scales the plane's vertices by the distance from the
+    plane's origin to the camera `cam` (the camera's location relative to the plane, after
+    the plane's constraint). XROMM_BlenderTools drives the plane's scale with a driver
+    that reads the plane's own place instead; in Blender that is a dependency cycle, so the
+    scale can lag a move by one update. A modifier is evaluated after the object's
+    transform: no cycle, and no Python. One group per camera, the camera set in its Object
+    Info node (a modifier's own inputs are set differently in different Blender versions)."""
+    ng = bpy.data.node_groups.new(name, "GeometryNodeTree")
+    mark(ng)
+    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    n = ng.nodes
+    gin = n.new("NodeGroupInput")
+    gin.location = (-800, 0)
+    gout = n.new("NodeGroupOutput")
+    gout.location = (400, 0)
+    info = n.new("GeometryNodeObjectInfo")
+    info.transform_space = "RELATIVE"
+    info.inputs["Object"].default_value = cam
+    info.location = (-600, -200)
+    length = n.new("ShaderNodeVectorMath")
+    length.operation = "LENGTH"
+    length.location = (-400, -200)
+    pos = n.new("GeometryNodeInputPosition")
+    pos.location = (-400, -50)
+    scale = n.new("ShaderNodeVectorMath")
+    scale.operation = "SCALE"
+    scale.location = (-200, -100)
+    setp = n.new("GeometryNodeSetPosition")
+    setp.location = (100, 0)
+    link = ng.links.new
+    link(info.outputs["Location"], length.inputs[0])
+    link(pos.outputs["Position"], scale.inputs[0])
+    link(length.outputs["Value"], scale.inputs["Scale"])
+    link(gin.outputs["Geometry"], setp.inputs["Geometry"])
+    link(scale.outputs["Vector"], setp.inputs["Position"])
+    link(setp.outputs["Geometry"], gout.inputs["Geometry"])
+    return ng
+
+
+def constrain_plane(plane, cam, d):
+    """After XROMM_BlenderTools, xCamBlender.py, importXCam: the plane moves only along
+    the camera's view axis and keeps filling the frame wherever it is."""
+    plane.lock_location = (True, True, False)
+    plane.lock_rotation = (True, True, True)
+    plane.lock_rotation_w = True
+    plane.lock_scale = (True, True, True)
+    # In the plane's local space, which is the camera's frame (the camera is its parent,
+    # with no parent inverse). Not CUSTOM space with the camera: there "Affect Transform"
+    # does not clamp the stored location, so a plane dragged through the camera would
+    # keep a location behind it and not move until dragged all the way back.
+    con = plane.constraints.new("LIMIT_LOCATION")
+    con.name = "xma_view_axis"
+    con.owner_space = "LOCAL"
+    con.use_min_x = con.use_max_x = True
+    con.use_min_y = con.use_max_y = True
+    con.min_x = con.max_x = 0.0
+    con.min_y = con.max_y = 0.0
+    # In front of the camera (Blender's camera looks down -Z), never on it, and beyond the
+    # camera's clip start (d / 1000), where it would not be seen.
+    near = max(d * 1e-2, 1e-5)
+    con.use_max_z = True
+    con.max_z = -near
+    con.use_transform_limit = True
+    # The locks stop the transform tools only; a rotation or scale typed in the N panel
+    # would still apply. These hold the plane square to the view whatever is typed.
+    rot = plane.constraints.new("LIMIT_ROTATION")
+    rot.name = "xma_square_to_view"
+    rot.owner_space = "LOCAL"
+    rot.use_limit_x = rot.use_limit_y = rot.use_limit_z = True
+    rot.min_x = rot.max_x = rot.min_y = rot.max_y = rot.min_z = rot.max_z = 0.0
+    sc = plane.constraints.new("LIMIT_SCALE")
+    sc.name = "xma_unit_scale"
+    sc.owner_space = "LOCAL"
+    sc.use_min_x = sc.use_max_x = sc.use_min_y = sc.use_max_y = True
+    sc.use_min_z = sc.use_max_z = True
+    sc.min_x = sc.max_x = sc.min_y = sc.max_y = sc.min_z = sc.max_z = 1.0
+    mod = plane.modifiers.new("xma_fill_view", "NODES")
+    mod.node_group = plane_node_group(cam.name + "_fill_view", cam)
+    plane["SID"] = d
+    plane["distance"] = d
+    add_distance_driver(plane, '["SID"]', near)
+    add_distance_driver(plane, '["distance"]', near)
 
 
 def load_image(base, img):
@@ -317,6 +417,12 @@ def make_camera(coll, base, c):
     M = (Rt @ Matrix.Diagonal((1.0, -1.0, -1.0))).to_4x4()
     M.translation = -(Rt @ t)
     ob.matrix_world = M
+    # Locked, as XROMM_BlenderTools locks the cameras it imports: the calibration fixes
+    # them (xCamBlender.py, importXCam).
+    ob.lock_location = (True, True, True)
+    ob.lock_rotation = (True, True, True)
+    ob.lock_rotation_w = True
+    ob.lock_scale = (True, True, True)
     ob["xma_label"] = c.get("label", "")
     ob["xma_number"] = int(c.get("number", 0))
     ob["xma_width"] = w
@@ -330,9 +436,10 @@ def make_camera(coll, base, c):
     ob["xma_flipped"] = bool(c.get("flipped", False))
     ob["xma_undistorted"] = bool(c.get("undistorted", False))
 
-    # The plane: the image's corners at depth 1 in the camera's frame (Blender axes).
+    # The plane: the image's corners seen at depth 1 in the camera's frame (Blender axes),
+    # around the origin; the object sits on the view axis and is scaled by its distance.
     corners = [(-0.5, -0.5), (-0.5, h - 0.5), (w - 0.5, h - 0.5), (w - 0.5, -0.5)]
-    verts = [((u - cx) / fx, -(v - cy) / fy, -1.0) for (u, v) in corners]
+    verts = [((u - cx) / fx, -(v - cy) / fy, 0.0) for (u, v) in corners]
     me = bpy.data.meshes.new(name + "_plane")
     me.from_pydata(verts, [], [(0, 1, 2, 3)])
     me.update()
@@ -350,10 +457,8 @@ def make_camera(coll, base, c):
     coll.objects.link(plane)
     plane.parent = ob
     plane.matrix_parent_inverse = Matrix.Identity(4)
-    plane.location = (0.0, 0.0, 0.0)
-    plane["distance"] = d
-    plane["SID"] = int(c.get("number", 0))
-    add_scale_drivers(plane)
+    plane.location = (0.0, 0.0, -d)
+    constrain_plane(plane, ob, d)
     image = load_image(base, img) if img else None
     mat = make_material(name + "_material", image, img.get("sequence") if img else None)
     mark(mat)

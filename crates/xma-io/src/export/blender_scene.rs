@@ -551,8 +551,9 @@ impl BlenderScene {
              properties (xma_width, xma_height, xma_pixel_aspect_x, xma_pixel_aspect_y). In\n\
              the Python console, after running build_scene.py in the Text editor:\n   \
              use_camera(\"Camera2\")\n\
-             sets them. The plane's custom property \"distance\" slides it along the view; it\n\
-             keeps filling the frame. Units are the calibration object's.\n\n\
+             sets them. The cameras are locked. A plane moves only toward or away from its\n\
+             camera (select it, G, Z, Z) and keeps filling the frame; its custom property SID shows\n\
+             its distance from the camera. Units are the calibration object's.\n\n\
              build_scene.py's header documents scene.json.\n",
         );
         s
