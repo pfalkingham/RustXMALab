@@ -21,6 +21,7 @@
 //! | (new) | check box | "Recognise a lost marker by its distances" (not in XMALab 3) |
 //! | (new) | check box | "Place a lost marker by its distances" (not in XMALab 3) |
 //! | (new) | check box | "Remove old points on another marker's dot" (not in XMALab 3) |
+//! | (new) | check box | "Follow the whole body's movement" (not in XMALab 3) |
 //! | (new) | group "multi-camera selected" | four tool buttons as above |
 //! | (new) | group "multi-camera all" | four tool buttons as above |
 //!
@@ -45,20 +46,21 @@
 //! always be unticked (outside a run): when the method becomes unavailable while it is
 //! ticked (a camera hidden, say), the sentence replaces the hint under it and the groups'
 //! buttons are disabled. Most of the method's settings are not shown: the defaults are used,
-//! but for four check boxes under the hint while the box above is ticked, each disabled while
-//! a run is open, and all four ticked at start (parity ledger U171). "Separate touching dots"
+//! but for five check boxes under the hint while the box above is ticked, each disabled while
+//! a run is open, and all five ticked at start (parity ledger U171, U179). "Separate touching dots"
 //! (parity ledger U169) sets `MultiTrackParams::split_touching` for every multi-camera run
 //! started from the window. Under it (parity ledger U170): "Recognise a lost marker by its
 //! distances" (`stat_links`, ledger A224), "Place a lost marker by its distances"
 //! (`distance_placement`, ledger A225) and "Remove old points on another marker's dot"
-//! (`keep_dot_rule`, rule (b) of ledger A221). Each is written to its `AppState` field
-//! (`multi_split_touching`, `multi_stat_links`, `multi_distance_placement`,
-//! `multi_keep_dot_rule`; all true while the multi-camera box is unticked), which
-//! [`crate::tracking_ui::multi_params`] reads when a run starts.
+//! (`keep_dot_rule`, rule (b) of ledger A221). Under those (parity ledger U179): "Follow the
+//! whole body's movement" (`consensus_shift`, ledger A228). Each is written to its `AppState`
+//! field (`multi_split_touching`, `multi_stat_links`, `multi_distance_placement`,
+//! `multi_keep_dot_rule`, `multi_consensus_shift`; all true while the multi-camera box is
+//! unticked), which [`crate::tracking_ui::multi_params`] reads when a run starts.
 //!
 //! Working: the tracking buttons (E8 to E11, [`crate::tracking_ui`]: a press requests the
 //! run, the continuous buttons show checked while their run goes on and a second press stops
-//! it), the multi-camera check box with its four options and the interpolation group ("Set Interpolation" raises `Action::SetInterpolationRange`, which
+//! it), the multi-camera check box with its five options and the interpolation group ("Set Interpolation" raises `Action::SetInterpolationRange`, which
 //! the Plot panel handles; "active" and "all" request `Edit::Interpolate`, also from the I
 //! and Shift+I keys through [`interpolate_request`]). "Add Trial" raises `Action::AddTrial`
 //! (the New Trial dialog, as the "+" of the workspace bar).
@@ -87,6 +89,10 @@ pub const DISTANCE_PLACEMENT_TIP: &str = "A lost marker is normally looked for w
 /// `MultiTrackParams::keep_dot_rule`, rule (b) of ledger A221).
 pub const KEEP_DOT_RULE_TIP: &str = "A multi-camera run keeps the points already in the project that it cannot confirm. Ticked (the default): such a point is removed where it lies on the dot the run gave to another marker, unless the two markers are touching there. Unticked: it is kept. A trade: ticked removes old points that had slid onto another marker's dot, and also some good points of two markers that really share a dot in that camera.";
 
+/// Tooltip of "Follow the whole body's movement" (new in this program, ledger U179;
+/// `MultiTrackParams::consensus_shift`, ledger A228).
+pub const CONSENSUS_SHIFT_TIP: &str = "When most of the markers in a camera have jumped by the same amount since the last frame, it is the animal that moved, so every marker's search in that camera follows that jump. This keeps markers through a sudden start or change of speed, and on the first step of a run started from one frame. Ticked (the default): the jump is followed. Unticked: each marker is predicted on its own, from its own movement. New in this program.";
+
 /// The page's own state.
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
@@ -106,6 +112,9 @@ pub struct DigitizationPage {
     /// "Remove old points on another marker's dot" (new, ledger U170; checked at start):
     /// `MultiTrackParams::keep_dot_rule` (ledger A221, rule (b)).
     pub keep_dot_rule: bool,
+    /// "Follow the whole body's movement" (new, ledger U179; checked at start):
+    /// `MultiTrackParams::consensus_shift` (ledger A228).
+    pub consensus_shift: bool,
 }
 
 impl Default for DigitizationPage {
@@ -116,6 +125,7 @@ impl Default for DigitizationPage {
             stat_links: true,
             distance_placement: true,
             keep_dot_rule: true,
+            consensus_shift: true,
         }
     }
 }
@@ -329,6 +339,12 @@ impl DigitizationPage {
                         "Remove old points on another marker's dot",
                         KEEP_DOT_RULE_TIP,
                     ),
+                    // New (ledger U179), built the same way.
+                    (
+                        &mut self.consensus_shift,
+                        "Follow the whole body's movement",
+                        CONSENSUS_SHIFT_TIP,
+                    ),
                 ] {
                     ui.add_enabled(
                         cx.state.running_track.is_none(),
@@ -349,6 +365,7 @@ impl DigitizationPage {
             cx.state.multi_stat_links = !self.multi_camera || self.stat_links;
             cx.state.multi_distance_placement = !self.multi_camera || self.distance_placement;
             cx.state.multi_keep_dot_rule = !self.multi_camera || self.keep_dot_rule;
+            cx.state.multi_consensus_shift = !self.multi_camera || self.consensus_shift;
         });
     }
 }

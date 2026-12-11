@@ -176,6 +176,26 @@
 //!    prediction is (gate `gate_rigid`, flagged as finding the marker again), and its identity
 //!    is checked by the statistics links of 4. to the partners it was placed from, with or
 //!    without `stat_links` (a placement has no reference frame).
+//!    **Following the whole body** (`consensus_shift`, new 11 December 2026, on by default;
+//!    parity ledger A228). A prediction from a marker's own track misses where the whole
+//!    subject moves at once: a sudden acceleration, or the first step of a run from one
+//!    frame (no velocity), where the movement since the last frame can be larger than the
+//!    gate. In each camera with at least `CONSENSUS_MIN_SUPPORT` (3) followed cells (cells
+//!    finding a marker again take no part), the offsets of the candidates of the ordinary
+//!    search (3. below; a cell of the wider first search within its wide radius) from their
+//!    predictions are compared; when more than half of the cells have no candidate within
+//!    their gate, they are searched again within `CONSENSUS_WIDE_GATES` (2) gates plus
+//!    `search_margin`. An offset is shared by a cell that has a candidate within
+//!    `CONSENSUS_TOLERANCE` (2 px) of it ([`consensus_offset`]). When the most shared offset
+//!    is shared by at least `CONSENSUS_MIN_SUPPORT` cells, by more than half of the camera's
+//!    followed cells and of those with any candidate, by more than any other offset, and is
+//!    longer than `CONSENSUS_MIN_OFFSET` (half) of the smallest of their gates, every
+//!    followed cell of the camera is predicted at its prediction moved by that offset, with
+//!    its gate unchanged and without the wider first search; the cells' search and choice
+//!    then proceed as below from the moved predictions. Otherwise nothing changes (the
+//!    ordinary search already made is reused). The other cameras are moved, or not, on
+//!    their own; a camera's moved prediction need not agree with the 3D prediction, and the
+//!    choice weighs the candidates against the moved one.
 //! 3. **Candidates.** The local maxima of the template's zero-mean normalised correlation
 //!    (at least `min_correlation`) within the gate plus `search_margin`, each refined by the
 //!    marker's own detection method as the existing tracker detects after tracking (search
@@ -1326,6 +1346,9 @@ impl MultiTracker {
             /// With `contrast_relative`, the other markers predicted in this camera at `e`,
             /// with their dot radii (`DotSearch::neighbours`).
             neighbours: Vec<(Point2, f64)>,
+            /// The ordinary search's candidates, already found by the whole body's movement
+            /// (`consensus_shift`) at an unchanged prediction, and reused.
+            pre: Option<Vec<Found>>,
         }
         // Per marker its 3D track at e: (position, frames since its latest 3D point, whether
         // a velocity was known).
@@ -1598,6 +1621,7 @@ impl MultiTracker {
                         reacquire,
                         wide,
                         neighbours: Vec::new(),
+                        pre: None,
                     });
                 }
             }
@@ -1710,6 +1734,116 @@ impl MultiTracker {
         for (cell, n) in cells.iter_mut().zip(neighbours) {
             cell.neighbours = n;
         }
+        // The whole body's movement (`consensus_shift`; 2. above, "Following the whole
+        // body"). Per camera, the offsets of the followed cells' candidates from their
+        // predictions: the ordinary search's (kept and reused when no shift is applied), or a
+        // wider one (`CONSENSUS_WIDE_GATES` gates plus the margin) when most cells have no
+        // candidate within their gate; a cell of the wider first search is searched within
+        // its wide radius. An offset shared by enough cells moves every followed cell of the
+        // camera.
+        if p.consensus_shift {
+            let t = view.t;
+            let cap = p.max_candidates.clamp(1, 16);
+            for c in 0..n_cam {
+                let idx: Vec<usize> = (0..cells.len())
+                    .filter(|&i| cells[i].camera == c && !cells[i].reacquire)
+                    .collect();
+                if idx.len() < CONSENSUS_MIN_SUPPORT {
+                    continue;
+                }
+                let Some(image) = end_images[c].as_ref() else {
+                    continue;
+                };
+                // `wider` false: the ordinary search (the wide radius for a cell of the wider
+                // first search); true: `CONSENSUS_WIDE_GATES` gates plus the margin.
+                let search_all = |wider: bool| -> Vec<Vec<Found>> {
+                    jobs::par_map(&idx, |&i| {
+                        let cell = &cells[i];
+                        let Some(tpl) = self.mem.templates.get(&(cell.marker, cell.camera)) else {
+                            return Vec::new();
+                        };
+                        let mk = &t.markers[cell.marker];
+                        let msize = msizes.get(&cell.marker).copied().unwrap_or(-1.0);
+                        let search = DotSearch {
+                            mk,
+                            marker: cell.marker,
+                            camera: cell.camera,
+                            frame: e,
+                            msize,
+                            shape: contrast_shape(mk, msize),
+                            median: medians.get(&(cell.marker, cell.camera)).map(|m| m.0),
+                            median_relative: medians.get(&(cell.marker, cell.camera)).map(|m| m.1),
+                            neighbours: &cell.neighbours,
+                            options_d: &options_d,
+                            wraps,
+                            p: &p,
+                            split: widths.get(&(cell.marker, cell.camera)).copied(),
+                            rules: p.split_rules(),
+                            splits: RefCell::new(Vec::new()),
+                        };
+                        let (reach, k) = if let Some((wide, ..)) = cell.wide {
+                            (wide, CONSENSUS_WIDE_CANDIDATES)
+                        } else if wider {
+                            (
+                                CONSENSUS_WIDE_GATES * cell.gate + p.search_margin,
+                                CONSENSUS_WIDE_CANDIDATES,
+                            )
+                        } else {
+                            (cell.gate + p.search_margin, cap)
+                        };
+                        search.candidates(image, &tpl.image, cell.prediction, reach, false, k, 0.0)
+                    })
+                };
+                let first = search_all(false);
+                let unfound = idx
+                    .iter()
+                    .zip(&first)
+                    .filter(|(i, l)| {
+                        let cell = &cells[**i];
+                        !l.iter()
+                            .any(|k| (k.cand.point - cell.prediction).norm() <= cell.gate)
+                    })
+                    .count();
+                let wider = if 2 * unfound > idx.len() {
+                    Some(search_all(true))
+                } else {
+                    None
+                };
+                let lists = wider.as_ref().unwrap_or(&first);
+                let offs: Vec<Vec<Point2>> = idx
+                    .iter()
+                    .zip(lists)
+                    .map(|(&i, l)| {
+                        l.iter()
+                            .map(|k| Point2::from(k.cand.point - cells[i].prediction))
+                            .collect()
+                    })
+                    .collect();
+                let shift = consensus_offset(&offs, idx.len());
+                let min_gate = idx
+                    .iter()
+                    .map(|&i| cells[i].gate)
+                    .fold(f64::INFINITY, f64::min);
+                let shift = shift.filter(|o| o.coords.norm() > CONSENSUS_MIN_OFFSET * min_gate);
+                let Some(o) = shift else {
+                    // No shift: the ordinary search at the unchanged predictions is reused.
+                    for (&i, l) in idx.iter().zip(first) {
+                        if cells[i].wide.is_none() {
+                            cells[i].pre = Some(l);
+                        }
+                    }
+                    continue;
+                };
+                for &i in &idx {
+                    let cell = &mut cells[i];
+                    cell.prediction += o.coords;
+                    cell.wide = None;
+                    if let Some(k) = markers.iter().position(|&m| m == cell.marker) {
+                        options[k].cameras[c].prediction = Some(cell.prediction);
+                    }
+                }
+            }
+        }
         // Per cell its candidates (with their detected sizes), the gate the choice uses and
         // the near gate (`CameraOptions::near_gate`; 0 for none).
         let found: Vec<CellFound> = {
@@ -1750,15 +1884,18 @@ impl MultiTracker {
                     splits: RefCell::new(Vec::new()),
                 };
                 let cap = p.max_candidates.clamp(1, 16);
-                let near = search.candidates(
-                    image,
-                    &tpl.image,
-                    cell.prediction,
-                    cell.gate + p.search_margin,
-                    cell.reacquire,
-                    cap,
-                    0.0,
-                );
+                let near = match &cell.pre {
+                    Some(v) => v.clone(),
+                    None => search.candidates(
+                        image,
+                        &tpl.image,
+                        cell.prediction,
+                        cell.gate + p.search_margin,
+                        cell.reacquire,
+                        cap,
+                        0.0,
+                    ),
+                };
                 let Some((wide, earlier, frames, f1)) = cell.wide else {
                     return (near, cell.gate, 0.0);
                 };
@@ -2671,6 +2808,94 @@ fn learn_width<S: GreySource + ?Sized>(
 
 /// The largest radius (pixels) a correlation search covers, whatever the gate.
 const MAX_SEARCH_RADIUS: f64 = 200.0;
+
+/// The whole body's movement (`MultiTrackParams::consensus_shift`): two offsets of candidates
+/// from their predictions within this many pixels are the same movement. New in this
+/// program.
+const CONSENSUS_TOLERANCE: f64 = 2.0;
+
+/// The whole body's movement: the fewest followed cells of one camera that must share an
+/// offset (a camera with fewer followed cells is never moved). Besides, the cells sharing it
+/// must be a strict majority of the camera's followed cells and of those with any candidate,
+/// and more than share any other offset. New in this program.
+const CONSENSUS_MIN_SUPPORT: usize = 3;
+
+/// The whole body's movement: an offset is applied only when it is longer than this fraction
+/// of the smallest gate of the camera's followed cells (a shorter one is within every gate
+/// already). New in this program.
+const CONSENSUS_MIN_OFFSET: f64 = 0.5;
+
+/// The whole body's movement: when most of a camera's followed cells have no candidate
+/// within their gate, the offsets are searched for within this many gates (plus
+/// `search_margin`). New in this program.
+const CONSENSUS_WIDE_GATES: f64 = 2.0;
+
+/// The whole body's movement: the most candidates a cell keeps from the wider search or the
+/// wide radius of the wider first search. New in this program.
+const CONSENSUS_WIDE_CANDIDATES: usize = 8;
+
+/// The whole body's movement (`MultiTrackParams::consensus_shift`): the offset most of a
+/// camera's followed cells share. `offs` holds per cell the offsets of its candidates from
+/// its prediction; `cells` is the number of the camera's followed cells. The support of an
+/// offset is the number of cells with a candidate within [`CONSENSUS_TOLERANCE`] of it, and
+/// its value the mean of each such cell's nearest one. The offset with the most support (of
+/// equal support, the shortest) is returned when that support is at least
+/// [`CONSENSUS_MIN_SUPPORT`], a strict majority of `cells` and of the cells with any
+/// candidate, and more than any offset more than twice the tolerance away from it has. New in
+/// this program.
+fn consensus_offset(offs: &[Vec<Point2>], cells: usize) -> Option<Point2> {
+    let tol = CONSENSUS_TOLERANCE;
+    let support = |o: Point2| -> (usize, Point2) {
+        let mut n = 0;
+        let mut sum = Point2::new(0.0, 0.0).coords;
+        for list in offs {
+            if let Some(q) = list
+                .iter()
+                .filter(|q| (**q - o).norm() <= tol)
+                .min_by(|a, b| (**a - o).norm().total_cmp(&(**b - o).norm()))
+            {
+                n += 1;
+                sum += q.coords;
+            }
+        }
+        (
+            n,
+            if n > 0 {
+                Point2::from(sum / n as f64)
+            } else {
+                o
+            },
+        )
+    };
+    let mut best: Option<(usize, Point2)> = None;
+    let mut second = 0usize;
+    for &o in offs.iter().flatten() {
+        let (n, mean) = support(o);
+        match best {
+            Some((bn, bo)) if n < bn || (n == bn && mean.coords.norm() >= bo.coords.norm()) => {
+                if (mean - bo).norm() > 2.0 * tol {
+                    second = second.max(n);
+                }
+            }
+            Some((bn, bo)) => {
+                if (mean - bo).norm() > 2.0 * tol {
+                    second = second.max(bn);
+                }
+                best = Some((n, mean));
+            }
+            None => best = Some((n, mean)),
+        }
+    }
+    let (n, o) = best?;
+    let with_candidates = offs.iter().filter(|l| !l.is_empty()).count();
+    let agreed = n >= CONSENSUS_MIN_SUPPORT
+        && 2 * n > cells
+        && n > second
+        && 2 * n > with_candidates
+        && o.x.is_finite()
+        && o.y.is_finite();
+    agreed.then_some(o)
+}
 
 /// The most correlation maxima a search beyond an inner radius (the wider first search)
 /// examines, strongest first, until `max_candidates` have passed the tests: each costs one

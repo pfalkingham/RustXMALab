@@ -101,6 +101,12 @@ or more markers followed in 3D, looks for it there with gate_rigid, and recognis
 those statistics. With rigid_min_frames=0 no statistics are kept and neither does anything.
 split_touching=0,stat_links=0,distance_placement=0 gives the run as it was before
 26 November 2026.
+consensus_shift=1 (new 11 December 2026, on by default; parity ledger A228) follows the
+whole body's movement: in a camera where most of the markers followed have a candidate at
+about the same offset (within 2 px) from their predictions, longer than half the smallest
+gate, every followed marker of that camera is searched for round its prediction moved by
+that offset (a sudden acceleration of the whole subject, or the first step of a run from
+one frame). consensus_shift=0 predicts each marker on its own, as before 11 December 2026.
 Parameters (--multi), with their defaults:
   max_reprojection_error=1.5  reprojection_factor=2.5  max_reprojection_cap=3
   gate=5  gate_hold=10  gate_growth=4  gate_max=24  max_gap=3  depth_gap=300
@@ -118,7 +124,7 @@ Parameters (--multi), with their defaults:
   overlap_decision=0.5  overlap_take=1  overlap_single_checked=0  keep_unconfirmed=1
   keep_dot_rule=1  split_touching=1  split_depth_ratio=0.35  split_rms_ratio=0.8
   split_min_apart=1.5  split_max_move=4  split_reach_widths=3  split_reach_margin=4
-  stat_links=1  distance_placement=1
+  stat_links=1  distance_placement=1  consensus_shift=1
 (pixels for distances; xma_vision::joint_tracking::MultiTrackParams documents each)
 ";
 
@@ -444,6 +450,7 @@ fn set_multi_params(
             "split_reach_margin" => p.split_reach_margin = f()?,
             "stat_links" => p.stat_links = n()? != 0,
             "distance_placement" => p.distance_placement = n()? != 0,
+            "consensus_shift" => p.consensus_shift = n()? != 0,
             "single_gate" => p.single_gate = f()?,
             "single_max_frames" => p.single_max_frames = n()?,
             "single_ambiguity" => p.single_ambiguity = f()?,

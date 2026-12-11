@@ -22,6 +22,11 @@
   toward or away from its camera (grab it and move it), growing or shrinking to
   keep filling the view, as in the XROMM Blender tools. Its SID property shows
   its distance from the camera.
+- Multi-camera tracking follows the whole animal's movement: when most markers in
+  a camera jump by the same amount at once (a sudden start or change of speed),
+  every marker's search follows that jump, so they are no longer all lost
+  together. On by default; untick "Follow the whole body's movement" on the
+  Marker tracking page to turn it off.
 
 ## 0.1.0
 

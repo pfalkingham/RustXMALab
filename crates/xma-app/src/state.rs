@@ -282,6 +282,10 @@ pub struct AppState {
     /// another marker's dot" (ledger U170), as above; true while the multi-camera box is
     /// unticked.
     pub multi_keep_dot_rule: bool,
+    /// Whether they follow the whole body's movement (`MultiTrackParams::consensus_shift`,
+    /// ledger A228): "Follow the whole body's movement" (ledger U179), as above; true while
+    /// the multi-camera box is unticked.
+    pub multi_consensus_shift: bool,
     /// View > DetectionSettings is open (`DetectionSettings::isVisible`).
     pub detection_settings_open: bool,
 }
@@ -316,6 +320,7 @@ impl Default for AppState {
             multi_stat_links: true,
             multi_distance_placement: true,
             multi_keep_dot_rule: true,
+            multi_consensus_shift: true,
             detection_settings_open: false,
         }
     }

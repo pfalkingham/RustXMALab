@@ -373,6 +373,15 @@ pub struct MultiTrackParams {
     /// `rigid_min_frames` 0 no statistics are kept and this does nothing. Default true: on by default since 26 November 2026
     /// (the author's decision; parity ledger A223, A224, A225).
     pub distance_placement: bool,
+    /// The whole body's movement is followed (the engine's module documentation, step 2,
+    /// "Following the whole body"): at each step, in each camera, where most of the markers
+    /// followed there have a candidate at about the same offset from their predictions, that
+    /// offset is taken as the subject's own movement since the last frame (a sudden
+    /// acceleration, or the first step of a run without a velocity), and every followed
+    /// marker of that camera is searched for round its prediction moved by it. False: each
+    /// marker is predicted on its own. Default true (new 11 December 2026; parity ledger
+    /// A228).
+    pub consensus_shift: bool,
 }
 
 impl Default for MultiTrackParams {
@@ -443,6 +452,7 @@ impl Default for MultiTrackParams {
             split_reach_margin: 4.0,
             stat_links: true,
             distance_placement: true,
+            consensus_shift: true,
         }
     }
 }
