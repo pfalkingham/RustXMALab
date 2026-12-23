@@ -1,4 +1,4 @@
-//! `xma edit`: apply an edit script (`oracle/FORMAT.md`, "Edit scripts") to a project
+//! `xma edit`: apply an edit script ([`xma_engine::edit::script`]) to a project
 //! headlessly, and the runner `xma parity` uses to replay the C++ editing reference.
 //!
 //! Each script operation is applied as the interface applies it: the edit itself
@@ -26,19 +26,24 @@ xma edit: apply an edit script to a project
 
 Usage: xma edit <project.xma> --script <file> [-o <out.xma>] [options]
 
-The script holds one operation per line, named and laid out as the engine's edits
-(oracle/FORMAT.md, \"Edit scripts\"; for example `SetPoint trial=0 marker=3 camera=1
-frame=10 x=540.25 y=456 status=60`). The project is opened as XMALab opens it (the active
+The script holds one operation per line, for example
+`SetPoint trial=0 marker=3 camera=1 frame=10 x=540.25 y=456 status=60`; --script-help prints
+the format and every operation. In a script, trials, markers, bodies, cameras and frames are
+numbered from 0, one less than in the window and in the options of the other commands: the
+example sets marker 4, camera 2, frame 11. The project is opened as XMALab opens it (the active
 trial is updated), then each operation is applied in order as one undo step, as the
 interface applies it: an action that works on the active trial first makes its trial the
 active one (as the trial selector does, which updates that trial). Each operation's result
 is printed: ok, rejected (with XMALab's message; nothing changed), invalid (an index out of
-range, a value a dialog would not accept), or not applied.
+range, a value a dialog would not accept), or not applied. When any operation was not ok, the
+others are applied and saved all the same and the command ends with 1 (with
+--xmalab3-compat: 0).
 
 `Dump` lines are only reported. `Save name=<file>` saves the project as XMALab's Save As
-into the --out-dir folder (skipped without it). `PlacePoint` (a click in a camera view or
-the Detailed View) and `RefinePoints` (the polynomial refinement) read the trial's images
-from its video files as the project stores them.
+into the --out-dir folder, which is made when it is missing (without --out-dir it is
+skipped). `PlacePoint` (a click in a camera view or the Detailed View) and `RefinePoints`
+(the polynomial refinement) read the trial's images from its video files as the project
+stores them.
 
 With --xmalab3-compat the values also pass through XMALab 3's dialog controls as the C++
 editing reference does: 2-decimal spin boxes (recording speed, cutoffs, mesh scale), their
@@ -48,6 +53,7 @@ driven by a body.
 
 Options:
       --script <file>      The edit script (required)
+      --script-help        Print the format of edit scripts
   -o, --output <out.xma>   Save the result there at the end, as Save As does
       --out-dir <dir>      Folder for the script's own Save operations
       --save-time <YYYY-MM-DDTHH:MM:SS>
@@ -59,8 +65,9 @@ Options:
   -h, --help               Print help
 ";
 
-const OPTS: [Opt; 6] = [
+const OPTS: [Opt; 7] = [
     Opt::value("script"),
+    Opt::flag("script-help"),
     Opt::value("output").short('o'),
     Opt::value("out-dir"),
     Opt::value("save-time"),
@@ -450,6 +457,10 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
         io.line(format_args!("{HELP}\n{}", settings::HELP));
         return Ok(());
     }
+    if p.has("script-help") {
+        io.line(crate::script_help::text().trim_end());
+        return Ok(());
+    }
     let path = p.positional(0, "the project file")?;
     p.at_most(1)?;
     let script = p
@@ -478,6 +489,11 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
         };
         let xmalab3 = p.has("xmalab3-compat");
         let mut not_applied = 0;
+        let mut operations = lines
+            .iter()
+            .filter(|l| !matches!(l.op, ScriptOp::Dump { .. } | ScriptOp::Save { .. }))
+            .count();
+        let mut whole = Ok(());
         for line in &lines {
             match &line.op {
                 ScriptOp::Dump { name } => {
@@ -490,18 +506,28 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
                 ScriptOp::Save { name } => {
                     match p.value("out-dir") {
                         Some(dir) => {
-                            let target = Path::new(dir).join(name);
-                            let report =
-                                doc.save_as(&target, &save_options(&save_time))
-                                    .map_err(|e| {
-                                        CliError::failed(format!("{}: {e}", target.display()))
-                                    })?;
-                            io.line(format_args!(
-                                "  line {}: Save: {} ({} entries)",
-                                line.line,
-                                report.path.display(),
-                                report.entries
-                            ));
+                            let options = save_options(&save_time);
+                            match crate::save_in(doc, Path::new(dir), name, &options) {
+                                Ok(report) => {
+                                    io.line(format_args!(
+                                        "  line {}: Save: {} ({} entries)",
+                                        line.line,
+                                        report.path.display(),
+                                        report.entries
+                                    ));
+                                    let saved = crate::saved_whole(&report, doc.compat(), io);
+                                    whole = whole.and(saved);
+                                }
+                                Err(e) if xmalab3 => return Err(CliError::failed(e)),
+                                Err(e) => {
+                                    io.line(format_args!(
+                                        "  line {}: Save: invalid: {e}",
+                                        line.line
+                                    ));
+                                    operations += 1;
+                                    not_applied += 1;
+                                }
+                            }
                             crate::console_lines(doc, io);
                         }
                         None => io.line(format_args!(
@@ -534,11 +560,7 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
             crate::console_lines(doc, io);
         }
         io.line(format_args!(
-            "{} operations, {not_applied} not applied",
-            lines
-                .iter()
-                .filter(|l| !matches!(l.op, ScriptOp::Dump { .. } | ScriptOp::Save { .. }))
-                .count()
+            "{operations} operations, {not_applied} not applied"
         ));
         for w in doc.warnings() {
             io.line(format_args!("  warning: {w}"));
@@ -552,7 +574,15 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
                 report.path.display(),
                 report.entries
             ));
+            whole = whole.and(crate::saved_whole(&report, doc.compat(), io));
         }
-        Ok(())
+        if not_applied > 0 && !xmalab3 {
+            return Err(crate::not_all_applied(
+                not_applied,
+                operations,
+                p.value("output"),
+            ));
+        }
+        whole
     })
 }

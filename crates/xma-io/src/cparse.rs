@@ -14,6 +14,12 @@
 //!
 //! Stream extraction follows libstdc++ (`num_get::_M_extract_float` and `_M_extract_int`,
 //! then `strtod` in the "C" locale), since the reference dumps come from a Linux build.
+//!
+//! The default mode's imports read a file's cells with [`CsvRecords`] and [`Cell`] instead:
+//! quoted fields are understood (ledger F96) and text is never the number 0 (ledger F94).
+//! [`csv_label`] is the writing side of the quoting.
+
+use std::borrow::Cow;
 
 use xma_model::Rgb;
 
@@ -296,9 +302,14 @@ pub fn c_int(v: f64) -> i32 {
 /// not a complete decimal number.
 #[must_use]
 pub fn qt_to_double(text: &str) -> f64 {
+    qt_number(text).unwrap_or(0.0)
+}
+
+/// [`qt_to_double`], with `None` for a text that is not a number.
+fn qt_number(text: &str) -> Option<f64> {
     let t = text.trim();
     if t.eq_ignore_ascii_case("nan") {
-        return f64::NAN;
+        return Some(f64::NAN);
     }
     let (sign, rest) = match t.as_bytes().first() {
         Some(b'-') => (-1.0, &t[1..]),
@@ -306,16 +317,158 @@ pub fn qt_to_double(text: &str) -> f64 {
         _ => (1.0, t),
     };
     if rest.eq_ignore_ascii_case("inf") || rest.eq_ignore_ascii_case("infinity") {
-        return sign * f64::INFINITY;
+        return Some(sign * f64::INFINITY);
     }
-    if t.is_empty()
-        || !t
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+    if !t
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
     {
-        return 0.0;
+        return None;
     }
-    t.parse().unwrap_or(0.0)
+    t.parse().ok()
+}
+
+/// What a cell of an imported file holds in the default mode (ledger F94).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cell {
+    /// No value: empty, `NaN` in any case (also with a sign or as `nan(ind)`, as C writes
+    /// it), `NA` (R's missing value), `N/A` or `#N/A` (Excel's).
+    Missing,
+    /// A number, which can be infinite.
+    Number(f64),
+    /// Anything else (`QString::toDouble` reads it as 0).
+    Text,
+}
+
+impl Cell {
+    /// Reads a cell; white space around it is ignored.
+    #[must_use]
+    pub fn read(field: &str) -> Self {
+        let t = field.trim();
+        let word = t.strip_prefix(['+', '-']).unwrap_or(t);
+        let nan = word.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("nan"))
+            && (word.len() == 3 || (word[3..].starts_with('(') && word.ends_with(')')));
+        let na = ["NA", "N/A", "#N/A"]
+            .iter()
+            .any(|w| t.eq_ignore_ascii_case(w));
+        if t.is_empty() || nan || na {
+            return Self::Missing;
+        }
+        qt_number(t).map_or(Self::Text, Self::Number)
+    }
+}
+
+/// One record of a comma-separated file: the line it starts on, from 1, and its fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsvRecord<'a> {
+    pub line: usize,
+    pub fields: Vec<Cow<'a, str>>,
+}
+
+/// The records of a comma-separated file with quoted fields (RFC 4180; ledger F96): without
+/// quotes, the [`lines`] of the file split at commas. A field that starts with `"` (after
+/// blanks) runs to its closing quote, commas and line ends included, with `""` for a quote.
+/// The closing quote must end the field; otherwise the quotes are characters like any other,
+/// since XMALab writes a name that holds them as it is. A byte order mark is skipped.
+#[derive(Clone, Debug)]
+pub struct CsvRecords<'a> {
+    data: &'a [u8],
+    pos: usize,
+    line: usize,
+}
+
+impl<'a> CsvRecords<'a> {
+    #[must_use]
+    pub fn new(data: &'a [u8]) -> Self {
+        Self {
+            data: data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data),
+            pos: 0,
+            line: 1,
+        }
+    }
+}
+
+impl<'a> Iterator for CsvRecords<'a> {
+    type Item = CsvRecord<'a>;
+
+    fn next(&mut self) -> Option<CsvRecord<'a>> {
+        let start = self.pos;
+        if start >= self.data.len() {
+            return None;
+        }
+        let mut fields = Vec::new();
+        loop {
+            let (field, end) = csv_field(self.data, self.pos);
+            fields.push(field);
+            self.pos = end + 1;
+            if self.data.get(end) != Some(&b',') {
+                break;
+            }
+        }
+        if self.data.get(self.pos - 1..=self.pos) == Some(b"\r\n") {
+            self.pos += 1;
+        }
+        let record = CsvRecord {
+            line: self.line,
+            fields,
+        };
+        let end = self.pos.min(self.data.len());
+        self.line += lines(&self.data[start..end]).len();
+        Some(record)
+    }
+}
+
+/// The field at `pos` and the position after it (a comma, a line end or the end of the data).
+fn csv_field(data: &[u8], pos: usize) -> (Cow<'_, str>, usize) {
+    if let Some((text, end)) = quoted_field(data, pos) {
+        return (Cow::Owned(qstring(&text)), end);
+    }
+    let end = data[pos..]
+        .iter()
+        .position(|b| matches!(b, b',' | b'\n' | b'\r'))
+        .map_or(data.len(), |n| pos + n);
+    (String::from_utf8_lossy(&data[pos..end]), end)
+}
+
+/// The text of a quoted field at `pos` and the position after it; `None` when no quoted
+/// field starts there.
+fn quoted_field(data: &[u8], pos: usize) -> Option<(Vec<u8>, usize)> {
+    let skip_blanks = |mut i: usize| {
+        while matches!(data.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+        i
+    };
+    let mut i = skip_blanks(pos);
+    if data.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    let mut text = Vec::new();
+    loop {
+        let quote = i + data[i..].iter().position(|&b| b == b'"')?;
+        text.extend_from_slice(&data[i..quote]);
+        i = quote + 1;
+        if data.get(i) != Some(&b'"') {
+            break;
+        }
+        text.push(b'"');
+        i += 1;
+    }
+    let end = skip_blanks(i);
+    matches!(data.get(end), None | Some(b',' | b'\n' | b'\r')).then_some((text, end))
+}
+
+/// A label of a comma-separated file: as it is in XMALab 3 (`as_given`), where a comma in a
+/// name shifts every later label; otherwise (ledger F96) in quotes when it holds a comma, a
+/// quote or a line break, as RFC 4180 has it.
+#[must_use]
+pub fn csv_label(text: &str, as_given: bool) -> Cow<'_, str> {
+    if as_given || !text.contains([',', '"', '\n', '\r']) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(format!("\"{}\"", text.replace('"', "\"\"")))
+    }
 }
 
 /// `QString::toInt()`: base 10, white space around ignored, an optional sign, 0 when the
@@ -882,6 +1035,105 @@ mod tests {
         assert_eq!(qt_to_int("1.0"), 0);
         assert_eq!(qt_to_int("3000000000"), 0);
         assert_eq!(qt_to_int("x"), 0);
+    }
+
+    #[test]
+    fn cells_are_missing_a_number_or_text() {
+        for t in [
+            "",
+            " ",
+            "NaN",
+            "nan",
+            " NAN ",
+            "-nan",
+            "nan(ind)",
+            "-nan(ind)",
+            "NA",
+            "na",
+            "N/A",
+            "#N/A",
+        ] {
+            assert_eq!(Cell::read(t), Cell::Missing, "{t:?}");
+        }
+        for (t, v) in [("12.5", 12.5), (" -3e2 ", -300.0), ("0", 0.0), (".5", 0.5)] {
+            assert_eq!(Cell::read(t), Cell::Number(v), "{t:?}");
+        }
+        assert_eq!(Cell::read("-inf"), Cell::Number(f64::NEG_INFINITY));
+        for t in [
+            "12,5", "1;2", "x", "1 2", "1e", ".", "-", "nano", "nan(", "NAN x", "#NA", "é", "0x1",
+        ] {
+            assert_eq!(Cell::read(t), Cell::Text, "{t:?}");
+        }
+    }
+
+    fn records(data: &[u8]) -> Vec<(usize, Vec<String>)> {
+        CsvRecords::new(data)
+            .map(|r| (r.line, r.fields.into_iter().map(Cow::into_owned).collect()))
+            .collect()
+    }
+
+    /// Without quotes the records are the lines split at commas, for every short text of the
+    /// characters that matter.
+    #[test]
+    fn records_without_quotes_are_lines_split_at_commas() {
+        let chars = b"a,\n\r ";
+        for n in 0..6_u32 {
+            for k in 0..5_usize.pow(n) {
+                let text: Vec<u8> = (0..n).map(|i| chars[k / 5_usize.pow(i) % 5]).collect();
+                let split = |l: &[u8]| {
+                    let l = qstring(l);
+                    split_commas(&l).into_iter().map(str::to_owned).collect()
+                };
+                let want: Vec<(usize, Vec<String>)> = lines(&text)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, l)| (i + 1, split(l)))
+                    .collect();
+                assert_eq!(records(&text), want, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_fields_are_read() {
+        let row = |line: usize, f: &[&str]| (line, f.iter().map(|s| (*s).to_owned()).collect());
+        assert_eq!(
+            records(b"\"a, b\",\"5\"\" c\", \"\" ,\"two\r\nlines\"\r\n1,2\n"),
+            vec![
+                row(1, &["a, b", "5\" c", "", "two\r\nlines"]),
+                row(3, &["1", "2"])
+            ]
+        );
+        // A quote that does not enclose the field is a character.
+        assert_eq!(
+            records(b"\"a\"_x,\"b,5\" c,\"d\n1"),
+            vec![row(1, &["\"a\"_x", "\"b", "5\" c", "\"d"]), row(2, &["1"])]
+        );
+        assert_eq!(records(b"\xEF\xBB\xBF1,2"), vec![row(1, &["1", "2"])]);
+        assert_eq!(records(b"\""), vec![row(1, &["\""])]);
+        assert_eq!(records(b"\"\""), vec![row(1, &[""])]);
+        assert_eq!(records(b"\"\"\""), vec![row(1, &["\"\"\""])]);
+    }
+
+    #[test]
+    fn labels_are_quoted_and_read_back() {
+        assert_eq!(csv_label("Femur distal_X", false), "Femur distal_X");
+        assert_eq!(csv_label("Femur, distal_X", false), "\"Femur, distal_X\"");
+        assert_eq!(csv_label("Femur, distal_X", true), "Femur, distal_X");
+        for name in [
+            "a,b",
+            "5\" x",
+            "\"",
+            "\"a\",\"b\"",
+            "a\r\nb",
+            " \"a\" ",
+            ",",
+            "\n",
+        ] {
+            let text = format!("{},{}\n", csv_label(name, false), csv_label(name, false));
+            let read = records(text.as_bytes());
+            assert_eq!(read, vec![(1, vec![name.to_owned(); 2])], "{name:?}");
+        }
     }
 
     #[test]

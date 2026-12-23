@@ -48,7 +48,9 @@
 //!   skipped and reported in both modes (XMALab skips them silently).
 //! - V27 (`trial_images_avi_not_written`): "avi" writes a Motion JPEG AVI
 //!   ([`xma_video::avi_writer`]); XMALab 3 on Linux writes nothing (its FFmpeg back end
-//!   refuses the codec -1), reported here as an error per camera.
+//!   refuses the codec -1), reported here as an error per camera. A frame that cannot be
+//!   read or has another size is reported, and the frame before it (a black one when there
+//!   is none) stands in its place, so that no later frame moves.
 //! - V28 (`trial_images_eight_bit`): a source deeper than 8 bits is written as a TIFF at its
 //!   depth (16-bit samples, the remap saturated at the depth's largest value, ledger V20);
 //!   JPEG, AVI and filtered images are 8-bit.
@@ -96,7 +98,7 @@ use xma_io::export::{mayacam, reprojection};
 use xma_model::CppCompat;
 use xma_video::avi_writer::{MjpegAviWriter, Samples, encode_jpeg};
 use xma_video::open::{FileSignature, OpenOptions as VideoOptions, file_signature, open_video};
-use xma_video::{FrameSource, SourceKind, VideoCompat};
+use xma_video::{FrameSource, SourceKind, VideoCompat, VideoError};
 use xma_vision::remap::lens_undistortion_maps;
 use xma_vision::undistortion::{LookupTable, create_lookup_table};
 use xma_vision::visual_filter::VisualFilter;
@@ -212,7 +214,7 @@ pub struct CameraImagesReport {
     pub folder: PathBuf,
     /// Files written, in frame order (one video for `avi`).
     pub written: Vec<PathBuf>,
-    /// Frames not written (0-based) and why.
+    /// Frames not written (0-based) and why; in a video, also what is in their place.
     pub skipped: Vec<(usize, String)>,
     /// Why the camera wrote nothing (or stopped).
     pub error: Option<String>,
@@ -517,6 +519,25 @@ impl TrialImagesJob {
         ))
     }
 
+    /// How many of the files [`TrialImagesJob::run`] writes exist already: the window asks
+    /// before it replaces them (ledger U186).
+    #[must_use]
+    pub fn existing_files(&self) -> usize {
+        let frames = self.spec.first..=self.spec.last;
+        let count = |c: &CameraPlan| {
+            if matches!(c.branch, Branch::Nothing(_)) {
+                return 0;
+            }
+            if self.spec.format == TrialImageFormat::Avi {
+                let avi = c.folder.join(format!("{}.avi", c.base));
+                return usize::from(!self.avi_refused && avi.exists());
+            }
+            let there = crate::export::existing_frames(&c.folder, |f| self.file_name(c, f));
+            there.iter().filter(|f| frames.contains(f)).count()
+        };
+        self.cameras.iter().map(count).sum()
+    }
+
     /// Writes every camera's frames, calling `progress` before each frame, stopping before
     /// the next frame once `cancel` returns true.
     ///
@@ -590,10 +611,12 @@ impl TrialImagesJob {
         };
         let (first, last) = (self.spec.first, self.spec.last);
         let frames = if first <= last { last - first + 1 } else { 0 };
-        // The video is opened at the first frame's size (the camera's, `Camera::getWidth`,
-        // which a project without calibration images does not store here).
-        let avi_path = c.folder.join(format!("{}.avi", c.base));
-        let mut avi: Option<MjpegAviWriter> = None;
+        let mut avi = AviOut {
+            path: c.folder.join(format!("{}.avi", c.base)),
+            fps: self.fps,
+            open: None,
+            full: false,
+        };
         for (i, frame) in (first..=last).enumerate().take(frames) {
             if cancel() {
                 return true;
@@ -604,42 +627,31 @@ impl TrialImagesJob {
                 frame: i,
                 frames,
             });
-            let (image, rgb) = match reader.read(frame) {
-                Ok(v) => v,
-                Err(e) => {
-                    r.skipped.push((frame, format!("could not be read: {e}")));
-                    continue;
-                }
-            };
-            let Some(out) = self.make_image(c, image) else {
-                r.skipped.push((
-                    frame,
-                    "its size differs from the undistortion grid's".to_owned(),
-                ));
-                continue;
-            };
+            let made = reader
+                .read(frame)
+                .map_err(|e| format!("could not be read: {e}"))
+                .and_then(|(image, rgb)| {
+                    let out = self.make_image(c, image).ok_or_else(|| {
+                        "its size differs from the undistortion grid's".to_owned()
+                    })?;
+                    Ok((out, rgb))
+                });
             if self.spec.format == TrialImageFormat::Avi {
-                let (w, h) = (out.width as u32, out.height as u32);
-                if avi.is_none() {
-                    match MjpegAviWriter::create(&avi_path, w, h, self.fps) {
-                        Ok(wr) => avi = Some(wr),
-                        Err(e) => {
-                            r.error = Some(e.to_string());
-                            return false;
-                        }
-                    }
-                }
-                if let Some(wr) = &mut avi
-                    && let Err(e) = wr.push(w, h, Samples::Rgb(&out.rgb8()))
-                {
-                    r.skipped.push((frame, e.to_string()));
+                if let Err(e) = avi.add(frame, made.map(|(out, _)| out), &mut r.skipped) {
+                    r.error = Some(e.to_string());
+                    return false;
                 }
                 continue;
             }
             let path = self.file_name(c, frame);
-            match encode(&out, self.spec.format, rgb).and_then(|b| write_whole(&path, &b)) {
+            let written = made.and_then(|(out, rgb)| {
+                encode(&out, self.spec.format, rgb)
+                    .and_then(|b| write_whole(&path, &b))
+                    .map_err(|e| format!("not written: {e}"))
+            });
+            match written {
                 Ok(()) => r.written.push(path),
-                Err(e) => r.skipped.push((frame, format!("not written: {e}"))),
+                Err(why) => r.skipped.push((frame, why)),
             }
         }
         progress(ImagesProgress {
@@ -648,8 +660,8 @@ impl TrialImagesJob {
             frame: frames,
             frames,
         });
-        match avi {
-            Some(w) if w.frames() > 0 => match w.finish() {
+        match avi.open {
+            Some((w, _)) if w.frames() > 0 => match w.finish() {
                 Ok(p) => r.written.push(p),
                 Err(e) => r.error = Some(e.to_string()),
             },
@@ -687,6 +699,85 @@ impl TrialImagesJob {
         } else {
             out
         })
+    }
+}
+
+/// A camera's video while it is written. A frame that cannot be written has the frame before
+/// it in its place (a black one when there is none), so that every later frame stays where
+/// it belongs.
+struct AviOut {
+    path: PathBuf,
+    fps: f64,
+    /// The file, opened at the first image's size (the camera's, `Camera::getWidth`, which
+    /// a project without calibration images does not store here), and the R, G, B samples
+    /// of the frame written last.
+    open: Option<(MjpegAviWriter, Vec<u8>)>,
+    /// An AVI file can hold no more: the video ends here.
+    full: bool,
+}
+
+impl AviOut {
+    /// Adds frame `frame`, or what stands in its place when there is no image of it (`Err`
+    /// with the reason) or its size is not the video's; such a frame is added to `skipped`,
+    /// which holds this camera's frames only.
+    ///
+    /// # Errors
+    /// The file cannot be created or written.
+    fn add(
+        &mut self,
+        frame: usize,
+        image: Result<UndistortImage, String>,
+        skipped: &mut Vec<(usize, String)>,
+    ) -> Result<(), VideoError> {
+        if self.full {
+            skipped.push((frame, "the video ends before it".to_owned()));
+            return Ok(());
+        }
+        let why = match image {
+            Ok(out) => {
+                let (w, h) = (out.width as u32, out.height as u32);
+                let (writer, last) = match self.open {
+                    Some(ref mut o) => o,
+                    None => {
+                        let mut writer = MjpegAviWriter::create(&self.path, w, h, self.fps)?;
+                        // The frames before this one, none of which could be written.
+                        let black = vec![0; out.width * out.height * 3];
+                        for (_, why) in skipped.iter_mut() {
+                            writer.push(w, h, Samples::Rgb(&black))?;
+                            why.push_str("; a black frame is in its place in the video");
+                        }
+                        self.open.insert((writer, black))
+                    }
+                };
+                let rgb = out.rgb8();
+                match writer.push(w, h, Samples::Rgb(&rgb)) {
+                    Ok(()) => {
+                        *last = rgb;
+                        return Ok(());
+                    }
+                    Err(e @ VideoError::Io { .. }) => return Err(e),
+                    Err(e) => e.to_string(),
+                }
+            }
+            Err(why) => why,
+        };
+        let why = match &mut self.open {
+            // What stands for it is written with the first image, which gives the size.
+            None => why,
+            Some((writer, last)) => {
+                let (w, h) = writer.size();
+                match writer.push(w, h, Samples::Rgb(last)) {
+                    Ok(()) => format!("{why}; the frame before it is in its place in the video"),
+                    Err(e @ VideoError::Io { .. }) => return Err(e),
+                    Err(_) => {
+                        self.full = true;
+                        format!("{why}; the video ends before it")
+                    }
+                }
+            }
+        };
+        skipped.push((frame, why));
+        Ok(())
     }
 }
 
@@ -997,6 +1088,33 @@ impl AllTrialsJob {
     #[must_use]
     pub fn output(&self) -> &Path {
         &self.output
+    }
+
+    /// How many of the files [`AllTrialsJob::run`] writes exist already
+    /// ([`TrialImagesJob::existing_files`]).
+    #[must_use]
+    pub fn existing_files(&self) -> usize {
+        let csv = |dir: PathBuf, files: &[ExportFile]| {
+            crate::export::existing_files(&dir, files, self.compat)
+        };
+        let mut n = 0;
+        for t in &self.trials {
+            let Ok(folder) = &t.folder else { continue };
+            for c in 0..self.n_cameras {
+                let dir = self.output.join(folder).join(format!("Camera {c}"));
+                n += csv(dir.join("calib"), &t.calib[c]);
+                if let Ok(f) = &t.markers[c] {
+                    n += csv(dir.join("markers"), f);
+                }
+                if let Ok(f) = &t.reprojection {
+                    n += csv(dir.join("reprojection_errors"), f);
+                }
+                if let Some(Ok(job)) = &t.images[c] {
+                    n += job.existing_files();
+                }
+            }
+        }
+        n
     }
 
     /// Writes everything in XMALab's order (per trial, per camera: `calib`, `images`,

@@ -1145,7 +1145,12 @@ fn import_ok(trial: usize, d: &ImportExportPoints, cx: &Ctx<'_>) -> Step {
 
 /// `ProjectFileIO::readTrials`, then "Choose trial to import".
 fn choose_xma_trial(trial: usize, path: &std::path::Path) -> Step {
-    match xma_engine::document::read_project(path, &xma_engine::document::OpenOptions::default()) {
+    // Only the names are wanted: no video is looked for.
+    let options = xma_engine::document::OpenOptions {
+        disable_image_search: true,
+        ..Default::default()
+    };
+    match xma_engine::document::read_project(path, &options) {
         Ok(loaded) => {
             let names: Vec<String> = loaded
                 .project
@@ -1431,7 +1436,7 @@ pub fn show(d: &mut PointsDialog, ctx: &egui::Context, env: &mut DialogEnv<'_>) 
                 let v = (*value).clamp(*min, *max);
                 ok_cancel(ui, &mut answer, &mut out.close, || Answer::Int(v));
             }
-            Form::FromTo(f) => match f.ui(ui) {
+            Form::FromTo(f) => match f.ui(ui, env.settings.visual_filter_percent()) {
                 Some(FromToAnswer::Ok) => {
                     let (a, b) = f.frames();
                     answer = Some(Answer::Range(a, b));

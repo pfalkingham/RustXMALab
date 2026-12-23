@@ -44,7 +44,7 @@ use xma_model::{AdjustedView, CalibrationType, Camera};
 use crate::frames::Frames;
 use crate::icons::Icon;
 use crate::panels::Cx;
-use crate::state::Workspace;
+use crate::state::{AppState, Workspace};
 use crate::widgets::image_view::{
     ImageAdjust, ImageView, ImageViewEvent, ImageViewState, ViewChange, ViewTransform,
 };
@@ -88,7 +88,21 @@ pub struct CameraViewState {
     pub transparency: f64,
     /// "Draw transparent bone models" (`GLCameraView::renderTransparentModels`).
     pub transparent_models: bool,
+    /// The camera's views wait for a picture ([`loading`]).
+    waiting: Option<Waiting>,
 }
+
+/// Since when a camera's views wait for the active frame's picture ([`loading`]).
+#[derive(Clone, Copy, Debug)]
+struct Waiting {
+    /// The video frame they show meanwhile.
+    shown: Option<usize>,
+    /// The main window's time when the wait began, or when `shown` last changed.
+    since: f64,
+}
+
+/// Seconds without a new picture after which a view says that it is loading.
+const LOADING_AFTER: f64 = 0.15;
 
 impl CameraViewState {
     /// The state of a newly set-up view (`CameraViewWidget::CameraViewWidget`), with the
@@ -113,6 +127,7 @@ impl CameraViewState {
             ],
             transparency: 0.5,
             transparent_models: true,
+            waiting: None,
         }
     }
 
@@ -366,6 +381,7 @@ fn image(ui: &mut egui::Ui, cx: &mut Cx<'_>, slot: &CameraSlot, camera: &Camera)
     if let Some(m) = message {
         centered_message(&painter, &t, &m, 12.0, crate::theme::VIEW_MESSAGE);
     }
+    let waiting = loading(ui, cx, cam, out.response.rect);
 
     for event in &out.events {
         match workspace {
@@ -389,7 +405,7 @@ fn image(ui: &mut egui::Ui, cx: &mut Cx<'_>, slot: &CameraSlot, camera: &Camera)
                 // selects the nearest marker (E4); `crate::tracking_ui::click`. Calibration
                 // and undistortion clicks: their overlays' `on_event`.
                 if workspace == Workspace::MarkerTracking {
-                    click_at(cx, cam, (pos.x, pos.y), modifiers);
+                    click_at(cx, cam, (pos.x, pos.y), modifiers, waiting);
                 }
             }
             ImageViewEvent::CtrlWheel { angle_delta } if workspace == Workspace::MarkerTracking => {
@@ -405,6 +421,69 @@ fn image(ui: &mut egui::Ui, cx: &mut Cx<'_>, slot: &CameraSlot, camera: &Camera)
         }
     }
     let _ = response;
+}
+
+/// The active frame (0-based) of Marker tracking, while camera `cam`'s views do not show
+/// its picture yet. `None` also when there is none to wait for: no video, or one that
+/// cannot be read.
+fn awaited_frame(frames: &Frames, state: &AppState, cam: usize) -> Option<usize> {
+    if state.workspace != Workspace::MarkerTracking {
+        return None;
+    }
+    let c = frames.cameras.get(cam)?;
+    if c.want.is_none() || c.failed || c.message.is_some() {
+        return None;
+    }
+    let frame = state.trial_view()?.active_frame;
+    // The frame number alone could be that of another trial's video.
+    let shown = c.shown == c.want && frames.displayed_frame(cam) == Some(frame);
+    (!shown).then_some(frame)
+}
+
+/// Whether camera `cam`'s view, just drawn in `view`, still shows the picture of another
+/// frame (or none yet) while the active frame's is being read: a click then is a place in
+/// that other picture, and sets no point. When no new picture has come for a moment
+/// ([`LOADING_AFTER`]) the view says "Loading frame N". While pictures keep coming, as in
+/// playing or dragging the frame slider, nothing is said. For the camera view and the
+/// Detailed View, which show one picture and share the wait.
+pub(crate) fn loading(ui: &mut egui::Ui, cx: &mut Cx<'_>, cam: usize, view: egui::Rect) -> bool {
+    let awaited = awaited_frame(cx.frames, cx.state, cam);
+    let shown = cx.frames.displayed_frame(cam);
+    let Some(state) = cx.frames.views.cameras.get_mut(cam) else {
+        return false;
+    };
+    let Some(frame) = awaited else {
+        state.waiting = None;
+        return false;
+    };
+    // The main window's clock in a floating Detailed View too: every window has its own.
+    let now = ui.ctx().input_for(egui::ViewportId::ROOT, |i| i.time);
+    let since = match state.waiting {
+        Some(w) if w.shown == shown => w.since,
+        _ => now,
+    };
+    state.waiting = Some(Waiting { shown, since });
+    let left = since + LOADING_AFTER - now;
+    if left > 0.0 {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(left));
+        return true;
+    }
+    let mut corner = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(view.shrink(6.0))
+            .id_salt(("loading", cam))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    corner.set_clip_rect(view.intersect(ui.clip_rect()));
+    egui::Frame::NONE
+        .fill(ui.visuals().window_fill)
+        .inner_margin(4.0)
+        .show(&mut corner, |ui| {
+            // Not selectable, so that the view under it keeps the mouse.
+            ui.add(egui::Label::new(format!("Loading frame {}", frame + 1)).selectable(false));
+        });
+    true
 }
 
 /// The C key: every camera view (hidden ones too) is centred on the active marker of the
@@ -437,15 +516,23 @@ pub fn center_on_active(
 /// A left click in Marker tracking (E1, E2, E4): the request, or the marker selected
 /// (`WizardDigitizationFrame::selectDigitizationPoint`, then `PointsDockWidget::selectPoint`).
 /// The detail views are centred after a selection here (`DetailViewDockWidget::centerViews`)
-/// and after a placed point by the application, once the point is written.
-fn click_at(cx: &mut Cx<'_>, cam: usize, pos: (f64, f64), modifiers: egui::Modifiers) {
+/// and after a placed point by the application, once the point is written. While the view
+/// waits for its picture (`waiting`, [`loading`]) no point is placed.
+fn click_at(
+    cx: &mut Cx<'_>,
+    cam: usize,
+    pos: (f64, f64),
+    modifiers: egui::Modifiers,
+    waiting: bool,
+) {
     let Some(doc) = cx.doc else { return };
     match crate::tracking_ui::click(doc, cx.state, cam, pos, modifiers, false) {
-        crate::tracking_ui::ClickOutcome::Request(r) => cx.request(r),
+        crate::tracking_ui::ClickOutcome::Request(r) if !waiting => cx.request(r),
         crate::tracking_ui::ClickOutcome::Select(m) => {
             cx.change(|s| s.select_marker(Some(m)));
         }
-        crate::tracking_ui::ClickOutcome::Nothing => {}
+        crate::tracking_ui::ClickOutcome::Request(_)
+        | crate::tracking_ui::ClickOutcome::Nothing => {}
     }
 }
 
@@ -466,4 +553,65 @@ pub fn centered_message(
     );
     let pos = r.center() - galley.size() / 2.0;
     painter.galley(pos, galley, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frames::{CameraImage, ImageId};
+    use crate::state::TrialView;
+
+    fn video(name: &str, frame: usize) -> Option<ImageId> {
+        let files = vec![std::path::PathBuf::from(name)].into();
+        Some(ImageId::Video { files, frame })
+    }
+
+    #[test]
+    fn a_view_waits_only_for_a_picture_that_can_come() {
+        let mut frames = Frames::new();
+        let mut state = AppState {
+            workspace: Workspace::MarkerTracking,
+            trials: vec![TrialView {
+                active_frame: 7,
+                start_frame: 1,
+                end_frame: 10,
+                n_frames: 10,
+                active_marker: None,
+                active_body: None,
+            }],
+            active_trial: Some(0),
+            ..AppState::default()
+        };
+        let image = |want, shown| CameraImage {
+            want,
+            shown,
+            ..CameraImage::default()
+        };
+        let mut awaited = |state: &AppState, c: CameraImage| {
+            frames.cameras = vec![c];
+            awaited_frame(&frames, state, 0)
+        };
+        // Shown, and on its way: after another frame, the same frame of another trial's
+        // video, or nothing.
+        assert_eq!(awaited(&state, image(video("a", 7), video("a", 7))), None);
+        for shown in [video("a", 6), video("b", 7), None] {
+            assert_eq!(awaited(&state, image(video("a", 7), shown)), Some(7));
+        }
+        // The frame changed since the picture was asked for.
+        assert_eq!(
+            awaited(&state, image(video("a", 6), video("a", 6))),
+            Some(7)
+        );
+        // No video; one that cannot be opened; a frame that cannot be read.
+        assert_eq!(awaited(&state, image(None, None)), None);
+        let mut c = image(video("a", 7), None);
+        c.message = Some("a not found".into());
+        assert_eq!(awaited(&state, c), None);
+        let mut c = image(video("a", 7), None);
+        c.failed = true;
+        assert_eq!(awaited(&state, c), None);
+        // Marker tracking only.
+        state.workspace = Workspace::Calibration;
+        assert_eq!(awaited(&state, image(video("a", 7), None)), None);
+    }
 }

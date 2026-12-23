@@ -63,15 +63,15 @@
 //! continuous run more than before refinement did (review 16e, the Rat's frames 1 to 26:
 //! single-step runs differ from those without refinement in 6 cells, a continuous run in 1).
 //!
-//! The known limit of the refinement: a marker that touches, at the start, something that
-//! is not a marker of the run (a bead nobody digitised, a marker left out of
-//! `multi-selected`, an edge of bone) makes one dark shape with it, and the refinement can
-//! take that merged shape's centre. When the move is consistent between the cameras, or
-//! lies along the other camera's epipolar line, the cross-camera check does not see it, and
-//! the run works from the merged centre (about 3 px off the marker in review 16e's scene,
-//! where the size check does not refuse it: its blob is 1.49 times the marker's mean size)
-//! for as long as the two stay merged. With the marker's size unknown (-1) no size check
-//! applies at all.
+//! The known limit of the refinement: a marker that touches, at the start, something that is
+//! not a marker of the run (a bead nobody digitised, a marker left out of `multi-selected`
+//! and not set by hand there, an edge of bone) makes one dark shape with it, and the
+//! refinement can take that merged shape's centre. When the move is consistent between the
+//! cameras, or lies along the other camera's epipolar line, the cross-camera check does not
+//! see it, and the run works from the merged centre (about 3 px off the marker in review
+//! 16e's scene, where the size check does not refuse it: its blob is 1.49 times the marker's
+//! mean size) for as long as the two stay merged. With the marker's size unknown (-1) no size
+//! check applies at all.
 //!
 //! The wider first search (3. below) also looks at the image of the frame one step beyond
 //! the frame being tracked, in a camera the run tracks, to confirm a candidate, and at the
@@ -110,6 +110,25 @@
 //! marker the run never had is neither searched for nor touched. A marker with a protected
 //! (hand-set) point ahead and nothing at the start becomes the run's when the run reaches
 //! that frame, and from there on it is searched for and its cells are handled as above.
+//!
+//! **Markers that are not selected** (`multi-selected`) are never the run's: they are not
+//! predicted, searched for, written, reset or counted in the reports, and their tracked points
+//! count for nothing. Their protected points (set by hand, and the others the run may not
+//! overwrite) count as those of the markers the run tracks do. At a frame where such a marker
+//! has one in a tracked camera it is a *guide*: it reserves its dot (rule 5 of the joint
+//! choice), it can touch a marker of the run ("Overlaps"), and with points in two cameras that
+//! agree it is a neighbour to place a lost marker from and a partner that confirms it. Its
+//! distances to the markers the run tracks are measured like any others (4. below), at the
+//! frames where its protected points give a 3D point; the distance between two guides is not.
+//! A guide whose points give no 3D point at a frame has no links there (a selected marker is
+//! then taken to be where it was predicted). So a marker set by hand at every frame, with
+//! points that agree, counts the same whether it is selected or not; one partly set by hand
+//! can help more when it is selected, since the run then follows it in between.
+//!
+//! In either case the dot a point set by hand reserves is the one whose detected centre lies
+//! within `same_dot` (1.5 px) of the point as it is stored. A point placed further off the
+//! centre (they can lie several pixels inside a long marker) is still a place near which a
+//! point seen by one camera alone is refused (`single_ambiguity`), but its dot is free.
 //!
 //! One step from frame `s` to the next frame `e` ([`MultiTracker::step`]); every parameter
 //! named is a field of [`MultiTrackParams`], which gives its default:
@@ -176,6 +195,11 @@
 //!    prediction is (gate `gate_rigid`, flagged as finding the marker again), and its identity
 //!    is checked by the statistics links of 4. to the partners it was placed from, with or
 //!    without `stat_links` (a placement has no reference frame).
+//!    **Neighbours set by hand.** A marker with points set by hand at `e` in two cameras or
+//!    more, whose 3D point passes its reprojection limit, is a followed neighbour for the
+//!    rigid prediction, the placement by distances and the ray rule (`ray_links`), at the
+//!    position its points give, not at the one predicted for it. The joint choice counts it
+//!    among the partners that confirm the lost marker (5.).
 //!    **Following the whole body** (`consensus_shift`, new 11 December 2026, on by default;
 //!    parity ledger A228). A prediction from a marker's own track misses where the whole
 //!    subject moves at once: a sudden acceleration, or the first step of a run from one
@@ -218,8 +242,8 @@
 //!    absolute contrast must also reach half of `min_contrast_fraction` of the median of
 //!    the recent absolute contrasts (a black dot on an almost black ground has a relative
 //!    contrast near 1 and an absolute one of a few grey levels); and where another marker
-//!    of the run is predicted in this camera at `e` so close that its dot may lie in or on
-//!    the candidate's ring (centre distance at most the ring's outer radius, the marker's
+//!    of the run is predicted in this camera at `e`, or is set by hand there, so close that
+//!    its dot may lie in or on the candidate's ring (centre distance at most the ring's outer radius, the marker's
 //!    dot radius plus 3.5 px, plus the other marker's dot radius; a dot radius is the
 //!    marker's mean size, 2.5 without one), the absolute test is used instead (a dark dot
 //!    in the ring darkens it and lifts the relative contrast: two markers merging). Corner
@@ -308,6 +332,42 @@
 //!    the run predicted near makes the test the absolute one as above. Otherwise the
 //!    candidate is the detected point, exactly as without the parameter. Each candidate
 //!    carries whether it was fitted apart to the writing (6.).
+//!    **Joined shapes** (`joined_shapes`, new 22 December 2026, on by default; parity ledger
+//!    A235). What a marker is joined with need not look like a second round dot: two pins
+//!    that cross in one camera make one bent bar, which no two dots explain, and the
+//!    detection returns the middle of the whole of it. Where the detection found a shape at
+//!    least `join_ratio` times the marker's mean size, the shape covers the correlation peak
+//!    and reaches the dot of another marker of the run (where that one is predicted, or set by
+//!    hand), and no two dots were fitted apart, that middle is **not** a candidate, however
+//!    near the peak it lies (taken once, it also spoils the marker's template for the frames
+//!    after). A shape that is large with no other marker on it is left to the detection: on
+//!    round beads the detected centre is then the better point, by the hand-finished data.
+//!    The correlation peak is, refined to a part of a pixel
+//!    ([`xma_vision::joint_tracking::subpixel_peak`]), with size -1, where the template's
+//!    correlation is at least `joined_min_correlation`. It gets no contrast test: the ring
+//!    round it lies on the rest of the joined shape, so its contrast says nothing about the
+//!    marker. What tells the parts of the shape apart is the marker's own picture, its
+//!    prediction and, above all, the other cameras: such a candidate is accepted only
+//!    together with a point of the marker in another camera, with a reprojection error of at
+//!    most `max_reprojection_error` (not the marker's own, larger limit), and never alone
+//!    ([`xma_vision::joint_tracking::choose_joint_on_shapes`]). The tests of the wider first
+//!    search that look at one camera's image alone (the frame beyond `e`, the earlier frame)
+//!    work without such candidates: nothing could confirm them there.
+//!    What was measured: in a recording with bar-shaped markers, two of them joined into a V
+//!    in one camera for about 240 frames, the two have points there at 218 and 221 of 241
+//!    frames, where they had 173 and 182. In a recording with round beads tracked from points
+//!    set by hand at a few frames, coverage is the same and about a third fewer points lie
+//!    more than 5 px off, mostly because fewer early wrong picks are carried on, not because
+//!    the points placed by this rule are better than others. They are less exact than a
+//!    detected point: on round beads that merge, about a third of them lay within 1 px of the
+//!    point set by hand (median 2 px).
+//!    Known limits: where the other camera cannot tell the parts of the shape apart (its lines
+//!    through them nearly coincide in this picture), nothing but the marker's picture and its
+//!    prediction does, and a slide along that line is not seen; the other camera's point may
+//!    itself be a candidate on a joined shape, so that two such candidates confirm each other;
+//!    in a run with one camera no such candidate can be accepted; and a joined shape a
+//!    little smaller than `join_ratio` times the mean size is still taken by its middle, so
+//!    that a small change of the mean size can change what follows.
 //! 4. **Rigid links.** Every pair of the run's markers whose 3D distance has been measured
 //!    at `rigid_min_frames` frames or more (the run's own 3D points: the `rigid_history`
 //!    frames behind the start, then each frame tracked) and whose spread is at most
@@ -340,7 +400,8 @@
 //!    nothing.
 //! 5. **Joint choice** across markers and cameras
 //!    ([`xma_vision::joint_tracking::choose_joint_overlapping`], with the run's overlaps
-//!    below; [`xma_vision::joint_tracking::choose_joint_linked`] documents the rules).
+//!    below; [`xma_vision::joint_tracking::choose_joint_linked`] documents the rules, and in
+//!    its 5. what a point set by hand means for the other markers: its dot is its marker's).
 //! 6. **Writing.** Accepted points are written with status `TRACKED` and their detected
 //!    size, as one batch per frame (the caller brackets the run in one undo step, as for
 //!    the existing kinds), and the 3D points are recomputed as after any point edit.
@@ -394,7 +455,11 @@
 //!    size), counts as a merged point ("Overlaps" below; with `overlap_clean`, the default,
 //!    no template, contrast or width is taken from it, and its frame's 3D point gives no
 //!    depth to a lost marker, no rigid prediction and no rigid statistics), and is counted
-//!    in `fitted_apart`.
+//!    in `fitted_apart`. A point on a joined shape (`joined_shapes`) is written and counts
+//!    as merged in the same way, and is counted in `joined_shapes`. With `joined_refresh`
+//!    above 0, the kept template is cut anew at such a point when its correlation there was
+//!    below that value (a shape that turns while joined); otherwise the last clean one is
+//!    kept.
 //!
 //! # Overlaps
 //!
@@ -403,8 +468,9 @@
 //! The run keeps an **overlap state** per pair of its markers and camera (in its memory, not
 //! in the document). A marker's position in a camera is its point at `s` (the run's own
 //! record, refined as above), or else its prediction at `e` where it is followed (not being
-//! found again). The pair enters the state when both have a position and the two lie within
-//! touching distance, the two dot radii (each the marker's mean size, 2.5 px without one)
+//! found again); a point set by hand at `e` stands for the prediction there. The pair enters
+//! the state when both have a position and the two lie within touching distance, the two dot
+//! radii (each the marker's mean size, 2.5 px without one)
 //! plus `overlap_margin`, or both are followed there and their predictions at `e` are; the
 //! two then *touch*. The state is held, whatever either marker does in that camera (one may
 //! lose its point), until both have points at `s` further apart than touching distance, or
@@ -481,8 +547,8 @@ use xma_vision::dot_fit::{
 use xma_vision::image::{GreySource, ImageF32};
 use xma_vision::joint_tracking::{
     CameraOptions, Candidate, JointCamera, MarkerOptions, MultiTrackParams, Overlap, Pick, Refusal,
-    RigidLink, choose_joint_overlapping, closest_point_on_ray, contrast_maxima, cut_ncc_template,
-    dot_contrast, dot_contrast_relative, local_maxima, ncc_surface, on_one_shape,
+    RigidLink, choose_joint_on_shapes, closest_point_on_ray, contrast_maxima, cut_ncc_template,
+    dot_contrast, dot_contrast_relative, local_maxima, ncc_surface, on_one_shape, subpixel_peak,
 };
 use xma_vision::tracking::template_size;
 
@@ -498,7 +564,8 @@ use crate::markers::FrameContext;
 pub enum MultiMarkers {
     /// Every marker of the trial (`xma track --kind multi`).
     All,
-    /// The markers listed (`--kind multi-selected`).
+    /// The markers listed (`--kind multi-selected`); of the others only the points set by hand
+    /// count (module documentation, "Markers that are not selected").
     Selected(Vec<usize>),
 }
 
@@ -867,6 +934,7 @@ impl MultiTracker {
             kept_older: 0,
             removed_older: 0,
             fitted_apart: 0,
+            joined_shapes: 0,
         }
     }
 
@@ -931,10 +999,20 @@ impl MultiTracker {
         behind(self.forward(), frame, k, n)
     }
 
-    fn markers(&self, doc: &Document) -> Vec<usize> {
+    /// Per marker of the trial, whether the run tracks it.
+    fn tracks(&self, doc: &Document) -> Vec<bool> {
+        let n = doc.trial(self.request.trial).markers.len();
         match &self.request.markers {
-            MultiMarkers::All => (0..doc.trial(self.request.trial).markers.len()).collect(),
-            MultiMarkers::Selected(v) => v.clone(),
+            MultiMarkers::All => vec![true; n],
+            MultiMarkers::Selected(v) => {
+                let mut own = vec![false; n];
+                for &m in v {
+                    if let Some(x) = own.get_mut(m) {
+                        *x = true;
+                    }
+                }
+                own
+            }
         }
     }
 
@@ -986,7 +1064,7 @@ impl MultiTracker {
         let depth_gap = p.depth_gap.min(n_frames);
         let velocity_window = p.velocity_window.clamp(1, n_frames.max(1));
         let rigid_history = p.rigid_history.min(n_frames);
-        let markers = self.markers(doc);
+        let own = self.tracks(doc);
         let n_cam = doc.project().cameras.len();
         let settings = doc.settings();
         let r_max = if settings.retrack_optimized_tracked_points {
@@ -1013,31 +1091,55 @@ impl MultiTracker {
             r_max,
             start: self.request.start_frame,
             forward,
+            own: &own,
             written: &self.mem.written,
             tri: RefCell::new(std::mem::take(&mut self.mem.tri_cache)),
             refined: RefCell::new(std::mem::take(&mut self.mem.refined)),
             merged: &merged_frames,
         };
+        // The step's markers, in the trial's order: those the run tracks and, as guides, the
+        // others with a point set by hand at `e` (module documentation, "Markers that are not
+        // selected").
+        let markers: Vec<usize> = (0..own.len())
+            .filter(|&m| own[m] || (0..n_cam).any(|c| view.protected(m, c, e)))
+            .collect();
+        let guide: Vec<bool> = markers.iter().map(|&m| !own[m]).collect();
+        // At the first step, those the run tracks and the others with a point set by hand at or
+        // behind the start, as far back as the refinement and the rigid statistics reach.
+        let refine_reach = max_gap.saturating_add(velocity_window).min(REFINE_REACH);
+        let at_start: Vec<usize> = if self.steps_done == 0 {
+            (0..own.len())
+                .filter(|&m| {
+                    own[m]
+                        || (0..=refine_reach.max(rigid_history))
+                            .map_while(|k| self.behind(s, k, n_frames))
+                            .any(|f| (0..n_cam).any(|c| view.protected(m, c, f)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // The markers' mean sizes from the points the run may read (a size of 1 to 50, as
-        // the document's mean size counts them), set up at the first step.
-        if self.steps_done == 0 {
-            for &m in &markers {
-                let mk = &view.t.markers[m];
-                let mut acc = (0.0, 0usize);
-                for c in 0..n_cam {
-                    for f in 0..mk.n_frames() {
-                        if view.trusted(m, c, f) {
-                            let z = mk.views[c].size[f];
-                            if z > 1.0 && z < 50.0 {
-                                acc.0 += z;
-                                acc.1 += 1;
-                            }
+        // the document's mean size counts them), set up when the run first meets the marker.
+        for &m in at_start.iter().chain(&markers) {
+            if self.mem.sizes.contains_key(&m) {
+                continue;
+            }
+            let mk = &view.t.markers[m];
+            let mut acc = (0.0, 0usize);
+            for c in 0..n_cam {
+                for f in 0..mk.n_frames() {
+                    if view.trusted(m, c, f) {
+                        let z = mk.views[c].size[f];
+                        if z > 1.0 && z < 50.0 {
+                            acc.0 += z;
+                            acc.1 += 1;
                         }
                     }
                 }
-                self.mem.sizes.insert(m, acc);
             }
+            self.mem.sizes.insert(m, acc);
         }
         let mean_size = |m: usize| -> f64 {
             match self.mem.sizes.get(&m) {
@@ -1070,8 +1172,9 @@ impl MultiTracker {
         // Which markers are the run's: at the first step, every marker with a trusted point
         // at or behind the start; at every step, a marker whose protected point the run has
         // reached (at e). Points the run writes are of markers it already has.
+        // A guide never is.
         if self.steps_done == 0 {
-            for &m in &markers {
+            for m in (0..own.len()).filter(|&m| own[m]) {
                 let n = view.t.markers[m].n_frames();
                 let behind_start: Box<dyn Iterator<Item = usize>> = if forward {
                     Box::new(0..=s.min(n.saturating_sub(1)))
@@ -1084,13 +1187,8 @@ impl MultiTracker {
                 }
             }
         }
-        for &m in &markers {
-            if (0..n_cam).any(|c| {
-                usable[c] && {
-                    let st = view.t.markers[m].views[c].status[e];
-                    st.has_data() && st > r_max
-                }
-            }) {
+        for m in (0..own.len()).filter(|&m| own[m]) {
+            if (0..n_cam).any(|c| view.protected(m, c, e)) {
                 self.mem.had.insert(m);
             }
         }
@@ -1106,8 +1204,8 @@ impl MultiTracker {
             // run's cache rests on a stored point that is refined below.
             debug_assert!(view.tri.borrow().is_empty());
             let options_d = jobs::detect_options(doc);
-            let reach = max_gap.saturating_add(velocity_window).min(REFINE_REACH);
-            let shapes: Vec<(usize, f64, bool)> = markers
+            let reach = refine_reach;
+            let shapes: Vec<(usize, f64, bool)> = at_start
                 .iter()
                 .filter_map(|&m| {
                     let msize = mean_size(m);
@@ -1141,7 +1239,7 @@ impl MultiTracker {
                         }
                         let mk = &view.t.markers[m];
                         let stored = mk.views[c].points[f];
-                        let others: Vec<Point2> = markers
+                        let others: Vec<Point2> = at_start
                             .iter()
                             .filter(|&&o| o != m && view.trusted(o, c, f))
                             .map(|&o| view.t.markers[o].views[c].points[f])
@@ -1206,7 +1304,7 @@ impl MultiTracker {
         let mut held_merged: Vec<((usize, usize), usize)> = Vec::new();
         let mut new_contrast: Vec<((usize, usize), (f64, f64))> = Vec::new();
         let mut new_widths: Vec<((usize, usize), f64)> = Vec::new();
-        for &m in &markers {
+        for m in (0..own.len()).filter(|&m| own[m]) {
             let mk = &view.t.markers[m];
             let msize = mean_size(m);
             let half = template_size(msize).saturating_add(3);
@@ -1305,7 +1403,7 @@ impl MultiTracker {
                 let Some(f) = self.behind(s, k, n_frames) else {
                     break;
                 };
-                add_pairs(&mut self.mem.pairs, &view, &markers, f);
+                add_pairs(&mut self.mem.pairs, &view, &at_start, f);
             }
         }
         let mut links: Vec<RigidLink> = Vec::new();
@@ -1313,6 +1411,7 @@ impl MultiTracker {
         if p.rigid_min_frames > 0 {
             for (i, &a) in markers.iter().enumerate() {
                 for (j, &b) in markers.iter().enumerate().skip(i + 1) {
+                    // (Two guides have no statistics: `add_pairs`.)
                     let Some(&(n, mean, m2)) = self.mem.pairs.get(&(a.min(b), a.max(b))) else {
                         continue;
                     };
@@ -1343,8 +1442,8 @@ impl MultiTracker {
             /// velocity: the wide radius, the marker's earlier point in this camera, the
             /// frames between it and `e`, and the frame of that point.
             wide: Option<(f64, Point2, usize, usize)>,
-            /// With `contrast_relative`, the other markers predicted in this camera at `e`,
-            /// with their dot radii (`DotSearch::neighbours`).
+            /// With `contrast_relative` or `joined_shapes`, the other markers predicted in
+            /// this camera at `e`, with their dot radii (`DotSearch::neighbours`).
             neighbours: Vec<(Point2, f64)>,
             /// The ordinary search's candidates, already found by the whole body's movement
             /// (`consensus_shift`) at an unchanged prediction, and reused.
@@ -1355,6 +1454,10 @@ impl MultiTracker {
         let pred3s: Vec<Option<(Point3, usize, bool)>> = markers
             .iter()
             .map(|&m| {
+                // A guide is not predicted.
+                if !own[m] {
+                    return None;
+                }
                 let (k, x1) = (1..=max_gap)
                     .map_while(|k| self.behind(e, k, n_frames).map(|f| (k, f)))
                     .find_map(|(k, f)| view.point3(m, f).map(|x| (k, x)))?;
@@ -1370,13 +1473,32 @@ impl MultiTracker {
                 ))
             })
             .collect();
+        // As `pred3s`, for the markers a lost marker is placed from: a neighbour set by hand
+        // at `e` in two cameras or more is where its points put it, not where its movement did.
+        let partner3s: Vec<Option<(Point3, usize, bool)>> = markers
+            .iter()
+            .zip(&pred3s)
+            .map(|(&m, &predicted)| {
+                view.point3_err(m, e)
+                    .filter(|x| {
+                        x.1 <= reprojection_limit(&view, m, e, n_frames, &p)
+                            .unwrap_or(p.max_reprojection_error)
+                    })
+                    .map(|x| (x.0, 1, true))
+                    .or(predicted)
+            })
+            .collect();
+        // A guide whose points give no 3D point at `e` confirms nothing: no link to it (a link
+        // counts in the number of partners a marker found again must keep).
+        let silent = |k: usize| guide[k] && partner3s[k].is_none();
+        links.retain(|l| !silent(l.a) && !silent(l.b));
         let mut options: Vec<MarkerOptions> = Vec::with_capacity(markers.len());
         let mut cells: Vec<Cell> = Vec::new();
         for (ki, &m) in markers.iter().enumerate() {
             let mk = &view.t.markers[m];
             let pred3 = pred3s[ki];
             // A marker the run never had is neither searched for nor touched.
-            if !self.mem.had.contains(&m) {
+            if !guide[ki] && !self.mem.had.contains(&m) {
                 options.push(MarkerOptions {
                     cameras: vec![CameraOptions::default(); n_cam],
                     reprojection_limit: None,
@@ -1406,6 +1528,10 @@ impl MultiTracker {
                     }
                     continue;
                 }
+                // Of a guide only the points set by hand count.
+                if guide[ki] {
+                    continue;
+                }
                 open[c] = true;
                 last_seen[c] = (1..=max_gap.max(depth_gap))
                     .map_while(|k| self.behind(e, k, n_frames).map(|f| (k, f)))
@@ -1424,6 +1550,10 @@ impl MultiTracker {
                         vel.is_some(),
                     ))
                 });
+            }
+            if guide[ki] {
+                options.push(mo);
+                continue;
             }
             // Whether a camera may follow the marker on its own: a 3D point of the marker
             // within `single_max_frames` frames, or the run started at most that many frames
@@ -1449,7 +1579,7 @@ impl MultiTracker {
                     &view,
                     &markers,
                     ki,
-                    &pred3s,
+                    &partner3s,
                     e,
                     n_frames,
                     depth_gap,
@@ -1476,7 +1606,7 @@ impl MultiTracker {
                     &view,
                     &markers,
                     ki,
-                    &pred3s,
+                    &partner3s,
                     e,
                     n_frames,
                     depth_gap,
@@ -1513,7 +1643,7 @@ impl MultiTracker {
                             } else {
                                 return None;
                             };
-                            let (y, k, _) = pred3s.get(q).copied().flatten()?;
+                            let (y, k, _) = partner3s.get(q).copied().flatten()?;
                             (k == 1).then_some((y, l.distance, l.tolerance))
                         })
                         .collect();
@@ -1634,7 +1764,7 @@ impl MultiTracker {
                     stat_to[j] = true;
                 }
             }
-            for j in (0..markers.len()).filter(|&j| j != ki && stat_to[j]) {
+            for j in (0..markers.len()).filter(|&j| j != ki && stat_to[j] && !silent(j)) {
                 if let Some((mean, tolerance, rigid)) =
                     pair_statistics(&self.mem.pairs, markers[ki], markers[j], &p)
                     && !rigid
@@ -1710,13 +1840,14 @@ impl MultiTracker {
             })
             .collect();
         let msizes: HashMap<usize, f64> = markers.iter().map(|&m| (m, mean_size(m))).collect();
-        // With `contrast_relative`, per cell the other markers predicted in its camera at
-        // `e`, with their dot radii: a candidate whose ring one of them may lie in is tested
-        // by the absolute contrast (`DotSearch::refine`).
+        // With `contrast_relative` or `joined_shapes`, per cell the other markers predicted in
+        // its camera at `e`, with their dot radii: a candidate whose ring one of them may lie
+        // in is tested by the absolute contrast (`DotSearch::refine`), and a large shape that
+        // reaches one of them is a joined one (`DotSearch::on_joined_shape`).
         let neighbours: Vec<Vec<(Point2, f64)>> = cells
             .iter()
             .map(|cell| {
-                if !p.contrast_relative {
+                if !(p.contrast_relative || p.joined_shapes) {
                     return Vec::new();
                 }
                 markers
@@ -1724,7 +1855,7 @@ impl MultiTracker {
                     .zip(&options)
                     .filter(|(m, _)| **m != cell.marker)
                     .filter_map(|(&m, o)| {
-                        let q = o.cameras.get(cell.camera)?.prediction?;
+                        let q = o.cameras.get(cell.camera)?.place()?;
                         let r = dot_radius(msizes.get(&m).copied().unwrap_or(-1.0));
                         (q.x.is_finite() && q.y.is_finite()).then_some((q, r))
                     })
@@ -1777,6 +1908,7 @@ impl MultiTracker {
                             options_d: &options_d,
                             wraps,
                             p: &p,
+                            joined: p.joined_shapes,
                             split: widths.get(&(cell.marker, cell.camera)).copied(),
                             rules: p.split_rules(),
                             splits: RefCell::new(Vec::new()),
@@ -1879,6 +2011,7 @@ impl MultiTracker {
                     options_d,
                     wraps,
                     p: &p,
+                    joined: p.joined_shapes,
                     split: widths.get(&(cell.marker, cell.camera)).copied(),
                     rules: p.split_rules(),
                     splits: RefCell::new(Vec::new()),
@@ -1952,8 +2085,8 @@ impl MultiTracker {
                 (out, wide, cell.gate)
             })
         };
-        // Per cell its candidates' detected sizes and whether each was fitted apart.
-        let mut sizes: HashMap<(usize, usize), Vec<(f64, bool)>> = HashMap::new();
+        // Per cell its candidates' detected sizes and how each was placed.
+        let mut sizes: HashMap<(usize, usize), Vec<(f64, Placed)>> = HashMap::new();
         for (cell, (list, gate, near_gate)) in cells.iter().zip(found) {
             let k = markers
                 .iter()
@@ -1964,8 +2097,21 @@ impl MultiTracker {
             options[k].cameras[cell.camera].candidates = list.iter().map(|x| x.cand).collect();
             sizes.insert(
                 (cell.marker, cell.camera),
-                list.iter().map(|x| (x.size, x.apart)).collect(),
+                list.iter().map(|x| (x.size, x.placed)).collect(),
             );
+        }
+
+        // The candidates on joined shapes (`joined_shapes`): (index in `markers`, camera,
+        // candidate).
+        let mut on_shapes: Vec<(usize, usize, usize)> = Vec::new();
+        for (k, &m) in markers.iter().enumerate() {
+            for c in 0..n_cam {
+                for (i, x) in sizes.get(&(m, c)).into_iter().flatten().enumerate() {
+                    if x.1 == Placed::Joined {
+                        on_shapes.push((k, c, i));
+                    }
+                }
+            }
         }
 
         // The overlap state (module documentation, "Overlaps"), per pair of the run's
@@ -1988,14 +2134,14 @@ impl MultiTracker {
                 if !usable[c] {
                     continue;
                 }
-                // (index, marker, point at s, followed prediction at e)
+                // (index, marker, point at s, followed prediction or point set by hand at e)
                 let had: Vec<(usize, usize, Option<Point2>, Option<Point2>)> = markers
                     .iter()
                     .enumerate()
-                    .filter(|(_, m)| self.mem.had.contains(m))
+                    .filter(|&(ki, m)| guide[ki] || self.mem.had.contains(m))
                     .map(|(ki, &m)| {
                         let q = options[ki].cameras.get(c).and_then(|o| {
-                            let q = o.prediction?;
+                            let q = o.place()?;
                             (!o.reacquire && q.x.is_finite() && q.y.is_finite()).then_some(q)
                         });
                         (ki, m, view.obs(m, c, s), q)
@@ -2003,6 +2149,9 @@ impl MultiTracker {
                     .collect();
                 for (i, &(ka, a, sa, qa)) in had.iter().enumerate() {
                     for &(kb, b, sb, qb) in &had[i + 1..] {
+                        if guide[ka] && guide[kb] {
+                            continue;
+                        }
                         let touching = dot_radius(mean_size(a)) + dot_radius(mean_size(b)) + margin;
                         let key = (a.min(b), a.max(b), c);
                         let within = |x: Option<Point2>, y: Option<Point2>| {
@@ -2059,7 +2208,9 @@ impl MultiTracker {
         // A rigid prediction's link may name a pair that also has a learned link: the choice
         // counts the partner once, kept only when both hold.
         links.extend(extra_links);
-        let choices = choose_joint_overlapping(&jcams, &options, &links, &overlaps, ctx.method, &p);
+        let choices = choose_joint_on_shapes(
+            &jcams, &options, &links, &overlaps, &on_shapes, ctx.method, &p,
+        );
         let mut tri = view.tri.into_inner();
         self.mem.refined = view.refined.into_inner();
 
@@ -2074,7 +2225,12 @@ impl MultiTracker {
         let mut messages: Vec<String> = Vec::new();
         // The cells written from a candidate fitted apart (`split_touching`).
         let mut apart: Vec<(usize, usize)> = Vec::new();
+        // The cells written from a candidate on a joined shape (`joined_shapes`).
+        let mut joined: Vec<(usize, usize, Candidate)> = Vec::new();
         for (k, choice) in choices.iter().enumerate() {
+            if guide[k] {
+                continue;
+            }
             let m = markers[k];
             for c in 0..n_cam {
                 if !usable[c] {
@@ -2084,8 +2240,10 @@ impl MultiTracker {
                     let cand = options[k].cameras[c].candidates[i];
                     let found = sizes.get(&(m, c)).and_then(|v| v.get(i)).copied();
                     let size = found.map(|x| x.0);
-                    if found.is_some_and(|x| x.1) {
-                        apart.push((m, c));
+                    match found.map(|x| x.1) {
+                        Some(Placed::Apart) => apart.push((m, c)),
+                        Some(Placed::Joined) => joined.push((m, c, cand)),
+                        Some(Placed::Detected) | None => {}
                     }
                     writes.push(Write {
                         marker: m,
@@ -2116,6 +2274,9 @@ impl MultiTracker {
                     }
                     Some(Refusal::Overlap) => {
                         "it overlaps another marker and which dot is which cannot be told"
+                    }
+                    Some(Refusal::Unconfirmed) => {
+                        "it is joined with something else there and no other camera confirms it"
                     }
                     Some(Refusal::NotFound) | None => continue,
                 };
@@ -2156,7 +2317,7 @@ impl MultiTracker {
             let options_d = jobs::detect_options(doc);
             let t = doc.trial(trial);
             for &m in &markers {
-                if !self.mem.had.contains(&m) {
+                if own[m] && !self.mem.had.contains(&m) {
                     continue;
                 }
                 let mk = &t.markers[m];
@@ -2255,11 +2416,34 @@ impl MultiTracker {
             }
         }
         // A point fitted apart from a touching dot is not a clean picture of its dot either
-        // (`split_touching`): it counts as merged.
-        for &(m, c) in &apart {
+        // (`split_touching`), nor is one on a joined shape (`joined_shapes`): both count as
+        // merged.
+        for (m, c) in apart
+            .iter()
+            .copied()
+            .chain(joined.iter().map(|&(m, c, _)| (m, c)))
+        {
             self.mem.merged.insert((m, c, e));
             if p.overlap_clean {
                 merged_frames.insert((m, e));
+            }
+        }
+        // A joined shape the kept template no longer looks like (`joined_refresh`): the
+        // template is cut anew at the accepted point.
+        for &(m, c, cand) in &joined {
+            if p.joined_refresh > 0.0
+                && cand.correlation < p.joined_refresh
+                && let Some(image) = end_images[c].as_ref()
+                && let Some(t) = self.mem.templates.get_mut(&(m, c))
+            {
+                let half = template_size(msizes.get(&m).copied().unwrap_or(-1.0)).saturating_add(3);
+                if let Some(cut) = with_grey(image, |g| {
+                    cut_ncc_template(g, cand.point.x, cand.point.y, half)
+                }) {
+                    t.image = cut;
+                    t.frame = e;
+                    t.held = e;
+                }
             }
         }
         for w in &writes {
@@ -2284,6 +2468,7 @@ impl MultiTracker {
                 r_max,
                 start: self.request.start_frame,
                 forward,
+                own: &own,
                 written: &self.mem.written,
                 tri: RefCell::new(std::mem::take(&mut self.mem.tri_cache)),
                 refined: RefCell::new(std::mem::take(&mut self.mem.refined)),
@@ -2312,6 +2497,7 @@ impl MultiTracker {
             kept_older,
             removed_older,
             fitted_apart: apart.len(),
+            joined_shapes: joined.len(),
         })
     }
 }
@@ -2419,6 +2605,9 @@ struct View<'a> {
     r_max: MarkerStatus,
     start: usize,
     forward: bool,
+    /// Per marker of the trial, whether the run tracks it: of the others it reads the
+    /// protected points only, at any frame.
+    own: &'a [bool],
     written: &'a HashSet<(usize, usize, usize)>,
     /// Per (marker, frame), the run's 3D point there and its largest reprojection error.
     tri: RefCell<TriCache>,
@@ -2443,10 +2632,25 @@ impl View<'_> {
         self.point3(m, f)
     }
 
+    /// Whether marker `m` has a protected point (set by hand, and the others the run may not
+    /// overwrite) in camera `c` at frame `f`, in a camera the run tracks.
+    fn protected(&self, m: usize, c: usize, f: usize) -> bool {
+        self.usable.get(c).copied().unwrap_or(false)
+            && self
+                .t
+                .markers
+                .get(m)
+                .and_then(|mk| mk.views.get(c)?.status.get(f))
+                .is_some_and(|&st| st.has_data() && st > self.r_max)
+    }
+
     /// Whether the run may read marker `m`'s point in camera `c` at frame `f`.
     fn trusted(&self, m: usize, c: usize, f: usize) -> bool {
         if !self.usable.get(c).copied().unwrap_or(false) {
             return false;
+        }
+        if !self.own.get(m).copied().unwrap_or(false) {
+            return self.protected(m, c, f);
         }
         let Some(v) = self.t.markers.get(m).and_then(|mk| mk.views.get(c)) else {
             return false;
@@ -2546,7 +2750,8 @@ fn triangulate_points(ctx: &FrameContext, points: &[(usize, Point2)]) -> Option<
 }
 
 /// Adds frame `f`'s 3D distances of every pair of `markers` (the run's own 3D points) to
-/// the pair statistics (Welford).
+/// the pair statistics (Welford). Pairs of two markers the run does not track are left out:
+/// nothing asks for them.
 fn add_pairs(
     pairs: &mut HashMap<(usize, usize), (usize, f64, f64)>,
     view: &View<'_>,
@@ -2559,6 +2764,9 @@ fn add_pairs(
         .collect();
     for (i, &(a, x)) in pts.iter().enumerate() {
         for &(b, y) in &pts[i + 1..] {
+            if !(view.own[a] || view.own[b]) {
+                continue;
+            }
             let d = (x - y).norm();
             if !d.is_finite() {
                 continue;
@@ -2755,23 +2963,34 @@ type CellFound = (Vec<Found>, f64, f64);
 /// coordinates (bits) and the two dots, if taken.
 type SplitMemo = (usize, u64, u64, Option<[FittedDot; 2]>);
 
+/// How a candidate was placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placed {
+    /// By the marker's detection (or at the correlation peak where it found nothing).
+    Detected,
+    /// One of two touching dots fitted apart (`split_touching`).
+    Apart,
+    /// By the marker's picture on a shape the detection joined with something else
+    /// (`joined_shapes`).
+    Joined,
+}
+
 /// A candidate found by [`DotSearch::candidates`]: the candidate, its detected size (-1 when
-/// nothing was detected, or when it was fitted apart) and whether it is one of two touching
-/// dots fitted apart (`split_touching`).
+/// nothing was detected, or when the detection did not place it) and how it was placed.
 #[derive(Clone, Copy, Debug)]
 struct Found {
     cand: Candidate,
     size: f64,
-    apart: bool,
+    placed: Placed,
 }
 
 /// A correlation peak refined ([`DotSearch::refine`]): the point, its detected size, and
-/// whether it is one of two touching dots fitted apart.
+/// how it was placed.
 #[derive(Clone, Copy, Debug)]
 struct Refined {
     point: Point2,
     size: f64,
-    apart: bool,
+    placed: Placed,
 }
 
 /// The least width (Gaussian sigma, pixels) a learned dot width may have
@@ -3130,12 +3349,16 @@ struct DotSearch<'a> {
     /// The median of the marker's recent relative contrasts in this camera
     /// (`contrast_relative`).
     median_relative: Option<f64>,
-    /// With `contrast_relative`: the other markers predicted in this camera at `e`, with
-    /// their dot radii (empty otherwise).
+    /// With `contrast_relative` or `joined_shapes`: the other markers predicted in this
+    /// camera at `e`, with their dot radii (empty otherwise).
     neighbours: &'a [(Point2, f64)],
     options_d: &'a xma_vision::detection::DetectOptions,
     wraps: bool,
     p: &'a MultiTrackParams,
+    /// Whether the marker's picture places it on a joined shape (`joined_shapes`); false in
+    /// the tests that look at one camera's image alone ([`DotSearch::there_before`],
+    /// [`DotSearch::confirmed`]), where no other camera can confirm such a candidate.
+    joined: bool,
     /// With `split_touching`, the marker's learned dot width in this camera (none before one
     /// is learned, or without the parameter: no splitting).
     split: Option<f64>,
@@ -3239,7 +3462,16 @@ impl DotSearch<'_> {
             if d > reach || (inner > 0.0 && d <= inner) {
                 continue;
             }
-            for r in self.refine(image, peak) {
+            for mut r in self.refine(image, peak) {
+                // On a joined shape the peak is the point: to a part of a pixel, and only
+                // where the template is found well.
+                if r.placed == Placed::Joined {
+                    let well = f64::from(v) >= p.joined_min_correlation;
+                    let Some((x, y)) = subpixel_peak(&surface.values, i, j).filter(|_| well) else {
+                        continue;
+                    };
+                    r.point = Point2::new(surface.off_x as f64 + x, surface.off_y as f64 + y);
+                }
                 if out
                     .iter()
                     .any(|k| (k.cand.point - r.point).norm() <= p.same_dot)
@@ -3248,7 +3480,7 @@ impl DotSearch<'_> {
                 }
                 // A centre fitted apart has the surface's correlation at its nearest pixel,
                 // where the surface covers it; else the peak's.
-                let correlation = if r.apart {
+                let correlation = if r.placed == Placed::Apart {
                     let i = r.point.x.round() as i64 - surface.off_x;
                     let j = r.point.y.round() as i64 - surface.off_y;
                     if i >= 0
@@ -3269,7 +3501,7 @@ impl DotSearch<'_> {
                         correlation: f64::from(correlation),
                     },
                     size: r.size,
-                    apart: r.apart,
+                    placed: r.placed,
                 });
                 if out.len() >= cap {
                     break 'peaks;
@@ -3289,7 +3521,10 @@ impl DotSearch<'_> {
     /// With `split_touching` and the marker's dot width known (`split`), the detected point is
     /// then examined for two touching dots ([`split_touching_dots`]); when two are taken, the
     /// two fitted centres are returned in place of the detected point, each with size -1 and
-    /// its own tests ([`DotSearch::fitted_candidate`]): none, one or both may pass.
+    /// its own tests ([`DotSearch::fitted_candidate`]): none, one or both may pass. With
+    /// `joined_shapes`, a shape joined with something else that was not fitted apart
+    /// ([`DotSearch::on_joined_shape`]) gives the peak instead of its centre, without the
+    /// tests of the shift and the contrast.
     fn refine(&self, image: &AlgorithmImage, peak: Point2) -> Vec<Refined> {
         let p = self.p;
         let mk = self.mk;
@@ -3340,6 +3575,19 @@ impl DotSearch<'_> {
                 .filter_map(|(dot, other)| self.fitted_candidate(image, peak, dot, other))
                 .collect();
         }
+        // A shape joined with something else: the peak in place of the shape's centre, tested
+        // by the caller and confirmed by another camera in the choice (`joined_shapes`).
+        if self.on_joined_shape(point, size, peak) {
+            let inside = peak.x >= 0.0 && peak.x < w && peak.y >= 0.0 && peak.y < h;
+            return inside
+                .then_some(Refined {
+                    point: peak,
+                    size: -1.0,
+                    placed: Placed::Joined,
+                })
+                .into_iter()
+                .collect();
+        }
         if (point - peak).norm() > p.max_detection_shift {
             return Vec::new();
         }
@@ -3370,8 +3618,37 @@ impl DotSearch<'_> {
         vec![Refined {
             point,
             size,
-            apart: false,
+            placed: Placed::Detected,
         }]
+    }
+
+    /// This search without the candidates on joined shapes (field `joined`).
+    fn dots_only(&self) -> Self {
+        DotSearch {
+            joined: false,
+            splits: RefCell::new(Vec::new()),
+            ..*self
+        }
+    }
+
+    /// Whether the detection at `peak` (its `point` and `size`) has joined the marker with
+    /// something else (`joined_shapes`): the shape is at least `join_ratio` times the marker's
+    /// mean size (none known: no), covers the peak, and reaches the dot of another marker of
+    /// the run where that one is predicted (`neighbours`).
+    fn on_joined_shape(&self, point: Point2, size: f64, peak: Point2) -> bool {
+        let p = self.p;
+        self.joined
+            && p.join_ratio.is_finite()
+            && p.join_ratio > 0.0
+            && self.msize > 0.0
+            && size >= p.join_ratio * self.msize
+            && shape_radius(self.mk.method, size).is_some_and(|r| {
+                (point - peak).norm() <= r
+                    && self
+                        .neighbours
+                        .iter()
+                        .any(|&(q, dot)| (q - point).norm() <= r + dot)
+            })
     }
 
     /// The two touching dots at the detected `point` of `image`, when the procedure takes two
@@ -3470,7 +3747,7 @@ impl DotSearch<'_> {
         Some(Refined {
             point,
             size: -1.0,
-            apart: true,
+            placed: Placed::Apart,
         })
     }
 
@@ -3515,7 +3792,8 @@ impl DotSearch<'_> {
         } else {
             0.0
         };
-        self.candidates(before, &template, point, r + margin, false, 16, 0.0)
+        self.dots_only()
+            .candidates(before, &template, point, r + margin, false, 16, 0.0)
             .iter()
             .any(|k| (k.cand.point - point).norm() < r && (k.cand.point - earlier).norm() > own)
     }
@@ -3550,17 +3828,18 @@ impl DotSearch<'_> {
         else {
             return false;
         };
-        self.candidates(
-            next,
-            &template,
-            q,
-            p.gate + p.search_margin,
-            false,
-            p.max_candidates.clamp(1, 16),
-            0.0,
-        )
-        .iter()
-        .any(|k| (k.cand.point - q).norm() <= p.gate)
+        self.dots_only()
+            .candidates(
+                next,
+                &template,
+                q,
+                p.gate + p.search_margin,
+                false,
+                p.max_candidates.clamp(1, 16),
+                0.0,
+            )
+            .iter()
+            .any(|k| (k.cand.point - q).norm() <= p.gate)
     }
 }
 
@@ -4109,12 +4388,13 @@ mod tests {
                 options_d: &options_d,
                 wraps: false,
                 p,
+                joined: p.joined_shapes,
                 split: Some(1.4),
                 rules: SplitRules::default(),
                 splits: RefCell::new(Vec::new()),
             };
             s.fitted_candidate(&pair, Point2::new(62.0, 60.0), fb, fa)
-                .is_some_and(|r| r.apart && r.size == -1.0)
+                .is_some_and(|r| r.placed == Placed::Apart && r.size == -1.0)
         };
         // The wrapper: passes with the deep dot taken out; with nothing taken out (a dot of
         // depth 0) the raw contrast fails.
@@ -4133,6 +4413,7 @@ mod tests {
             options_d: &options_d,
             wraps: false,
             p: &absolute,
+            joined: absolute.joined_shapes,
             split: Some(1.4),
             rules: SplitRules::default(),
             splits: RefCell::new(Vec::new()),

@@ -213,11 +213,16 @@ pub fn try_dataset_entry(name: &str) -> Result<Option<Dataset>> {
 /// ```
 ///
 /// - Panics if `datasets.json` cannot be read or does not list `name` (a programming error).
-/// - If the project file or the dump directory is absent, prints
+/// - If there is no `datasets.json` (a checkout without the reference data), or the project
+///   file or the dump directory is absent, prints
 ///   `oracle dataset '<name>' is not present; skipping` to stderr and returns `None`,
 ///   unless `XMA_REQUIRE_ORACLE=1`, in which case it panics.
 #[track_caller]
 pub fn dataset(name: &str) -> Option<Dataset> {
+    if !oracle_required() && !datasets_file().exists() {
+        eprintln!("oracle dataset '{name}' is not present; skipping");
+        return None;
+    }
     let entry = match try_dataset_entry(name) {
         Ok(Some(d)) => d,
         Ok(None) => panic!(

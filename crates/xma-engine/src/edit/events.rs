@@ -28,7 +28,8 @@ fn event_mut(doc: &mut Document, trial: usize, event: usize) -> &mut Event {
 /// Ported from ui/EventDockWidget.cpp, EventDockWidget::on_pushButtonAdd_clicked
 /// (`:164-185`) and core/Trial.cpp, Trial::addEvent (`:481-485`). An empty name adds
 /// nothing in the C++ ([`EditError::Invalid`] here); a name already present is refused with
-/// XMALab's message.
+/// XMALab's message. Any other name is accepted: one no file can have ("swing/stance") is
+/// stored in a file of another name when the project is saved (ledger F88).
 pub(super) fn add_event(doc: &mut Document, trial: usize, name: &str) -> EditResult {
     check_trial(doc, trial)?;
     if name.is_empty() {

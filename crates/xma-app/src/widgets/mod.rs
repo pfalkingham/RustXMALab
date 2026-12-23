@@ -3,5 +3,6 @@
 
 pub mod image_view;
 pub mod plot;
+pub mod popups;
 pub mod scene3d;
 pub mod view_keys;

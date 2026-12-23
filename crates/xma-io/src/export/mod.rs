@@ -24,7 +24,8 @@
 //! - Numbers: `std::ofstream` with `precision(17)`, so `%.17g` for doubles
 //!   ([`crate::cfmt::format_g17`]) and plain decimal for integers. Missing values are the
 //!   literal `NaN` ([`crate::cfmt::MISSING_NAN`]).
-//! - Separator `,` with no space, no quoting or escaping of names.
+//! - Separator `,` with no space. A label holding a comma, a quote or a line break is quoted
+//!   (ledger F96); XMALab 3 mode: no quoting.
 //! - Lines end with `\n` (the C++ opens files in text mode, so `\r\n` on Windows; the
 //!   reference files and this port use `\n`).
 //! - File names inside a folder are built as the C++ concatenates them: zero-padded 1-based

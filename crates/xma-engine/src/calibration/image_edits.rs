@@ -355,16 +355,17 @@ pub(crate) fn remove_optimization(doc: &mut Document, camera: usize, image: usiz
 }
 
 /// The "yes" of the pending-changes question (C11, C39), in the workspace shown: the grids
-/// with pending changes in the Undistortion workspace, the cameras with pending changes in
-/// the Calibration workspace (one calibration over all images each; in the default mode the
-/// trials are then flagged, ledger A133). Nothing in Marker tracking.
+/// with pending changes in the Undistortion workspace (in the default mode the cameras are
+/// then calibrated again and the trials flagged, ledger A230), the cameras with pending
+/// changes in the Calibration workspace (one calibration over all images each; in the
+/// default mode the trials are then flagged, ledger A133). Nothing in Marker tracking.
 ///
 /// Ported from ui/WizardUndistortionFrame.cpp and ui/WizardCalibrationCubeFrame.cpp,
 /// checkForPendingChanges.
 pub(crate) fn recompute_pending(doc: &mut Document) -> EditResult {
     let mut outcome = EditOutcome::none();
     match doc.session().workspace {
-        Workspace::Undistortion => super::undistortion::recompute_pending_grids(doc)?,
+        Workspace::Undistortion => return super::undistortion::recompute_pending_grids(doc),
         Workspace::Calibration => {
             let flagged = flagged_cameras(doc);
             if flagged.is_empty() {

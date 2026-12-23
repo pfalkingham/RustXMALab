@@ -14,7 +14,8 @@
 //! on the interface thread with no progress and keeps the dialog open, removing each item from
 //! the list when it is done. A file of another type typed into the video question is queued
 //! and reported when processed; XMALab drops it and leaves its list out of step with its
-//! queue. "Undistort" with an empty queue does nothing, as in XMALab.
+//! queue. "Undistort" with an empty queue does nothing, as in XMALab. Files the queue would
+//! replace are asked about once (ledger U186); XMALab replaces them.
 
 use std::path::{Path, PathBuf};
 
@@ -129,8 +130,10 @@ impl UndistortSequenceDialog {
     /// Ported from ui/UndistortSequenceDialog.cpp, on_pushButtonUndist_clicked (the work is
     /// the application's job).
     pub fn undistort(&mut self) -> Option<DialogResult> {
-        (!self.items.is_empty())
-            .then(|| DialogResult::UndistortSequence(std::mem::take(&mut self.items)))
+        (!self.items.is_empty()).then(|| DialogResult::UndistortSequence {
+            items: std::mem::take(&mut self.items),
+            replace: false,
+        })
     }
 
     /// Draws the form.

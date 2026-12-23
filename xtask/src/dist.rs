@@ -264,6 +264,41 @@ mod tests {
         }
     }
 
+    /// The `.deb` asks for the packages that the install text names for Debian and Ubuntu, and
+    /// the text explains each library. The driver is left to the user, who may have a vendor's;
+    /// the C library and its companion are on every system.
+    #[test]
+    fn deb_packages_are_those_of_the_install_text() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(root.join("dist/INSTALL-linux.txt")).unwrap();
+        let (_, apt) = text.split_once("sudo apt install").unwrap();
+        let (apt, _) = apt.split_once("Fedora:").unwrap();
+        let mut told: Vec<&str> = apt.split_whitespace().collect();
+        told.retain(|p| *p != "mesa-vulkan-drivers");
+        told.sort_unstable();
+        let manifest =
+            std::fs::read_to_string(root.parent().unwrap().join("crates/xma-app/Cargo.toml"))
+                .unwrap();
+        let (_, depends) = manifest.split_once("\ndepends = [\n").unwrap();
+        let (depends, _) = depends.split_once("\n]").unwrap();
+        let mut asked: Vec<&str> = depends
+            .lines()
+            .map(|l| l.trim().trim_end_matches(',').trim_matches('"'))
+            // The first of `a | b`, without its version.
+            .map(|l| l.split_whitespace().next().unwrap())
+            .filter(|p| !["libc6", "libgcc-s1"].contains(p))
+            .collect();
+        asked.sort_unstable();
+        assert_eq!(asked, told);
+        for (package, library) in [
+            ("libdbus-1-3", "libdbus-1.so.3"),
+            ("libwayland-egl1", "libwayland-egl.so.1"),
+        ] {
+            assert!(asked.contains(&package), "{package}");
+            assert!(text.contains(library), "{library}");
+        }
+    }
+
     /// The archive's folder holds the two programs, the menu entry and its picture, and the
     /// install text names each of them and says how to add the menu entry by hand.
     #[test]

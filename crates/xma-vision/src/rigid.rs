@@ -32,7 +32,9 @@
 //!   resolves this and passes the world position ([`VirtualPointFrame::world`]).
 //! - `poseComputed[frame]` is the `is_some()` of [`PoseOutcome::pose`]. Where the C++
 //!   leaves the stored pose untouched (no pose computed), the caller keeps its old value.
-//! - After all frames, [`make_rotations_continuous`], then filtering ([`crate::filter`]).
+//! - After all frames, [`make_rotations_continuous`] (by default [`make_rotations_nearest`],
+//!   ledger A229), then filtering ([`crate::pose_filter`]; in the XMALab 3 mode the six
+//!   numbers of the pose one by one, [`crate::filter`]; ledger A234).
 //! - [`pose_errors`] for every frame after `computePose` (with the pose just computed,
 //!   before [`make_rotations_continuous`]) and, with the filtered pose, after filtering.
 //!
@@ -186,6 +188,18 @@ pub struct RigidCompat {
     /// [`MAX_RAY_COMBINATIONS`] combinations gets no correspondences from the rays
     /// ([`From2dOutcome::capped`]).
     pub pose_from_2d_uncapped: bool,
+    /// A229: the continuity step turns every rotation vector more than 150 degrees from the
+    /// one before it ([`make_rotations_continuous`]). Fixed: [`make_rotations_nearest`].
+    /// Read by the caller of the step.
+    pub rotations_continued_by_angle: bool,
+    /// A231: the refinement divides by the rotation angle of the camera and of the body, so
+    /// that a rotation of exactly zero gives NaN. Fixed: the limits are used
+    /// (`crate::pose_refine`).
+    pub refinement_divides_by_zero_angle: bool,
+    /// A234: the pose filter works on the translation and the rotation vector, component by
+    /// component. Fixed: on the unit quaternion and the path of the body's centre
+    /// ([`crate::pose_filter::filter_poses`]). Read by the caller of the filter.
+    pub poses_filtered_as_vectors: bool,
 }
 
 impl RigidCompat {
@@ -202,6 +216,9 @@ impl RigidCompat {
         uncalibrated_cameras_in_refinement: false,
         refinement_without_skew: false,
         pose_from_2d_uncapped: false,
+        rotations_continued_by_angle: false,
+        refinement_divides_by_zero_angle: false,
+        poses_filtered_as_vectors: false,
     };
 
     /// Everything as XMALab 3 does it.
@@ -217,6 +234,9 @@ impl RigidCompat {
         uncalibrated_cameras_in_refinement: true,
         refinement_without_skew: true,
         pose_from_2d_uncapped: true,
+        rotations_continued_by_angle: true,
+        refinement_divides_by_zero_angle: true,
+        poses_filtered_as_vectors: true,
     };
 
     /// [`through_f32`] when [`RigidCompat::single_precision`], else the point itself.
@@ -574,6 +594,11 @@ pub fn fit_rigid_transform(src: &[Point3], dst: &[Point3]) -> Option<RigidTransf
 /// leaves the vector as it is. Tier A.
 /// Oracle: `trial_<t>/rb_pose_kabsch.csv`, `rb_pose_optimized.csv` (stored after this step).
 ///
+/// The XMALab 3 mode's rule only ([`RigidCompat::rotations_continued_by_angle`]): two short
+/// vectors that point opposite ways, a body near its reference orientation, are close
+/// together as they are, and this replaces the later one by a vector almost 2 pi long
+/// (ledger A229).
+///
 /// Panics if the slices differ in length.
 pub fn make_rotations_continuous(rotations: &mut [Vector3], valid: &[bool]) {
     assert_eq!(rotations.len(), valid.len(), "one valid flag per rotation");
@@ -597,6 +622,56 @@ pub fn make_rotations_continuous(rotations: &mut [Vector3], valid: &[bool]) {
         }
     }
 }
+
+/// Makes a sequence of rotation vectors continuous: each is written with the whole number of
+/// turns about its own axis, `r (1 + 2 pi k / |r|)`, that brings it nearest to the one before
+/// it. The rotation is the same for every `k`; `k = -1` is the replacement of
+/// [`make_rotations_continuous`], with the same arithmetic.
+///
+/// Not a port: the default mode's rule in place of [`make_rotations_continuous`] (ledger
+/// A229), with the same order and the same `valid` rule (a gap breaks the chain). A vector is
+/// left exactly as it is unless another number of turns is nearer by more than rounding, so
+/// that a second pass over the result changes nothing. A zero vector has no axis and takes
+/// that of the vector before it. Values that are not finite are left alone, as is a vector
+/// without a `valid` flag.
+///
+/// The vectors still jump near a full turn from the reference: there the vector as computed
+/// is short and points wherever the noise points, so no number of turns joins it to the one
+/// before. Each is the right rotation all the same. Only a filter that works on the vectors'
+/// components is misled by the jumps; the default pose filter does not
+/// ([`crate::pose_filter::filter_poses`], ledger A234).
+pub fn make_rotations_nearest(rotations: &mut [Vector3], valid: &[bool]) {
+    for i in 1..rotations.len().min(valid.len()) {
+        if valid[i - 1] && valid[i] {
+            rotations[i] = nearest_turns(rotations[i], &rotations[i - 1]);
+        }
+    }
+}
+
+/// `rotation` written with the whole number of turns that brings it nearest to `to`: the rule
+/// of [`make_rotations_nearest`] for one vector.
+pub(crate) fn nearest_turns(rotation: Vector3, to: &Vector3) -> Vector3 {
+    /// Half a turn, and more than rounding adds to it for vectors up to 1e7 long.
+    const HALF_TURN: f64 = std::f64::consts::PI + 1e-6;
+    let angle = norm3(varr(&rotation));
+    let axis = if angle > NO_LENGTH {
+        rotation / angle
+    } else {
+        to / norm3(varr(to))
+    };
+    // How far along the axis the nearest point to `to` lies from this vector.
+    let ahead = axis.dot(to) - angle;
+    if ahead.is_finite() && ahead.abs() > HALF_TURN {
+        let two_pi = 2.0 * std::f64::consts::PI;
+        axis * (angle + two_pi * (ahead / two_pi).round())
+    } else {
+        rotation
+    }
+}
+
+/// Below this the squares in the length of a vector lose their digits; such a rotation vector
+/// is no rotation.
+pub(crate) const NO_LENGTH: f64 = 1e-150;
 
 /// Maps a point from body (reference) coordinates to world coordinates with a pose:
 /// `Rᵀ (x − t)`.

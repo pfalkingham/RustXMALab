@@ -208,6 +208,46 @@ pub fn resolve_stored_path(dir: Option<&Path>, stored: &str) -> PathBuf {
     dir.map_or(p.clone(), |d| d.join(&p))
 }
 
+/// The file name of a path stored in the project, with either separator.
+#[must_use]
+pub fn stored_file_name(stored: &str) -> String {
+    let path = adjust_path_to_os(stored);
+    Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or(path)
+}
+
+/// Depth-first search of `dir` for an entry named `name`; returns the folder that holds the
+/// first one found. Entries are visited in name order ignoring case (`QDir`'s default sort),
+/// files and folders together. Videos that are not where the project says are searched for
+/// with it from the project's folder, by the window after a load and by
+/// [`crate::read_project`] for a trial without a frame count.
+///
+/// Ported from ui/MainWindow.cpp, `listFiles`.
+#[must_use]
+pub fn find_file_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .collect();
+    entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
+    for e in entries {
+        let path = e.path();
+        if e.file_name().to_string_lossy() == name {
+            return Some(dir.to_path_buf());
+        }
+        // Symbolic links to folders are not followed (QDir lists them, but following them
+        // could loop).
+        if e.file_type().is_ok_and(|t| t.is_dir())
+            && let Some(found) = find_file_recursive(&path, name)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// The bytes of a still image stored in the project (a calibration image or an
 /// undistortion grid of camera `camera`) and the path they were found under: the archive
 /// entry of that name (with either separator), else the entry `<camera name>/<file name>`,

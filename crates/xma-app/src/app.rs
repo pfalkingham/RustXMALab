@@ -22,8 +22,9 @@
 //! Which panels are shown is computed each frame from the state ([`panel_wanted`]), the
 //! rules `MainWindow::workspaceChanged` applies with `show()` and `hide()`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::actions::{Action, ActionContext, ActionQueue, collect_shortcuts};
 use crate::dialogs::windows::{ToolWindow, welcome_due};
@@ -90,6 +91,17 @@ pub struct Options {
     pub system_links: bool,
 }
 
+/// Whether a trial has other video files in `b` than in `a` (trials added or deleted keep the
+/// files of the others).
+fn trial_files_differ(a: &[Arc<xma_model::Trial>], b: &[Arc<xma_model::Trial>]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).any(|(a, b)| {
+            !Arc::ptr_eq(a, b)
+                && !(a.videos.iter().map(|v| &v.filenames))
+                    .eq(b.videos.iter().map(|v| &v.filenames))
+        })
+}
+
 /// The application. Public fields are for tests and for the panels' packages to inspect.
 pub struct XmaApp {
     pub state: AppState,
@@ -122,6 +134,15 @@ pub struct XmaApp {
     /// quitting), not when the answer is given, so that a cancelled next step (a file
     /// dialog, the camera count) keeps it (ledger U61).
     discard_recovery: Option<u64>,
+    /// The project's file as this window read or last wrote it; `None` when it saw none (a
+    /// dataset never saved, a file missing at opening): "Save" asks before it replaces
+    /// another (ledger U187).
+    on_disk: Option<crate::saving::FileStamp>,
+    /// The document was opened from a recovery copy and has not been saved since: "Save
+    /// changes?" says that this work is meant.
+    recovered: bool,
+    /// An undo or redo ran: the trial on screen is brought up to date (`document_changed`).
+    undone: bool,
     /// Counts the documents shown: moves whenever the open document is closed or replaced
     /// (not when a save puts its saved copy in place). Work started on a document checks it
     /// before changing the project when it ends ("Denoise Images" relink).
@@ -262,6 +283,9 @@ impl XmaApp {
             save_changes: 0,
             after_save: None,
             discard_recovery: None,
+            on_disk: None,
+            recovered: false,
+            undone: false,
             doc_generation: 0,
             autosave: Autosave::default(),
             file_chooser: if opts.native_file_dialogs {
@@ -327,6 +351,12 @@ impl XmaApp {
             } else {
                 app.actions.push(Action::OpenPath(p.clone()));
             }
+        } else if let Some(first) =
+            crate::saving::recovery_path(None, app.recovery_dir().as_deref())
+        {
+            // A dataset that was never saved when the program ended (ledger U188).
+            let copies = crate::saving::recoveries(&first);
+            app.dialogs.offer_recovery(PathBuf::new(), None, copies);
         }
         app
     }
@@ -507,6 +537,7 @@ impl XmaApp {
         let ctx = ui.ctx().clone();
         // The rest of a wheel notch a drop-down took in an earlier frame (`qt::combo_wheel`).
         crate::qt::combo_wheel_begin_frame(&ctx);
+        crate::widgets::popups::begin_frame(&ctx);
         if !self.started {
             self.started = true;
             // A press anywhere outside a text field ends the typing in it and gives the
@@ -827,7 +858,10 @@ impl XmaApp {
                     return;
                 }
                 // MainWindow::on_actionSave_Project_triggered: Save As without a file name.
-                match self.session.doc.as_ref().and_then(|d| d.path()) {
+                // A recovery copy opened as a file of its own is saved under another name:
+                // the program removes such files (ledger U188).
+                let path = self.session.doc.as_ref().and_then(|d| d.path());
+                match path.filter(|p| crate::saving::recovery_copy_of(p).is_none()) {
                     Some(p) => {
                         let p = p.to_path_buf();
                         self.start_save(p, SaveKind::Save);
@@ -836,28 +870,21 @@ impl XmaApp {
                 }
             }
             Action::SaveProjectAs if self.pending_guard(&a, confirmed) => {}
-            Action::SaveProjectAs => match self.choose_save_path() {
-                Some(p) => self.start_save(p, SaveKind::SaveAs),
-                None => self.after_save = None,
-            },
-            Action::SaveSubdatasetAs => {
-                // MainWindow::saveProjectAs(true): the file, then TrialSelectorDialog.
-                if let Some(path) = self.choose_save_path() {
-                    let names = self.facts.trial_names.clone();
-                    self.dialogs.open(Dialog::TrialSelector {
-                        path,
-                        names,
-                        selected: BTreeSet::new(),
-                    });
-                }
-            }
+            Action::SaveProjectAs => self.ask_save_path(document::SaveName::Own),
+            // MainWindow::saveProjectAs(true): the file, then TrialSelectorDialog.
+            Action::SaveSubdatasetAs => self.ask_save_path(document::SaveName::Subset),
             Action::Undo | Action::Redo => {
                 if let Some(doc) = self.session.doc.as_mut() {
+                    let before = doc.project().trials.clone();
                     let _ = if a == Action::Undo {
                         doc.undo()
                     } else {
                         doc.redo()
                     };
+                    self.undone = true;
+                    if trial_files_differ(&before, &doc.project().trials) {
+                        self.frames.files_replaced();
+                    }
                     // Ledger A210: after an undo or a redo the same action writes its
                     // capped-frames line again.
                     self.capped_lines_written.clear();
@@ -1233,10 +1260,8 @@ impl XmaApp {
         let name = doc
             .path()
             .map_or_else(|| "untitled".to_owned(), project_name);
-        self.dialogs.open(Dialog::SaveChanges {
-            name,
-            then: then.clone(),
-        });
+        self.dialogs
+            .ask_save_changes(name, then.clone(), self.recovered);
         true
     }
 
@@ -1330,13 +1355,55 @@ impl XmaApp {
                 project,
                 recovery,
                 recovered,
+                copies,
             } => {
-                // "Open saved version" discards the recovered changes (ledger U61).
-                if !recovered {
-                    self.remove_recovery_file(&recovery);
+                let project = (!project.as_os_str().is_empty()).then_some(project);
+                // "Open saved version" declines the copies of a project, "Do not open it"
+                // the one chosen, of a dataset never saved: the others are of other
+                // datasets, and are offered next (ledger U188).
+                if !recovered
+                    && let Some(first) = crate::saving::recovery_path(
+                        project.as_deref(),
+                        self.recovery_dir().as_deref(),
+                    )
+                {
+                    let declined: Vec<_> = copies
+                        .into_iter()
+                        .filter(|c| project.is_some() || c.path == recovery)
+                        .collect();
+                    match crate::saving::decline_recoveries(&first, &declined) {
+                        Ok(()) if project.is_none() => {
+                            let others = crate::saving::recoveries(&first);
+                            self.dialogs.offer_recovery(PathBuf::new(), None, others);
+                        }
+                        Ok(()) => {}
+                        // In a dialog: opening the project clears the Console.
+                        Err(e) => self
+                            .dialogs
+                            .error(format!("Cannot rename the recovery copy: {e}")),
+                    }
                 }
-                self.start_open(&project, recovered.then_some(recovery.as_path()));
+                match project {
+                    Some(p) => self.start_open(&p, recovered.then_some(recovery.as_path())),
+                    None if recovered => self.start_open_untitled(&recovery),
+                    None => {}
+                }
             }
+            DialogResult::SaveTo { path, subset, then } => self.save_to(path, subset, then),
+            DialogResult::ChangedOnDisk {
+                path,
+                replace,
+                then,
+            } => {
+                self.after_save = then;
+                if replace {
+                    self.start_save(path, SaveKind::Replace);
+                } else {
+                    self.ask_save_path(document::SaveName::Other);
+                }
+            }
+            DialogResult::WriteExport(ready) => crate::dialogs::exports::write_ready(self, &ready),
+            DialogResult::WriteImages(flow, dir) => self.run_images_export(&flow, &dir, true),
             DialogResult::TrialProperties { trial, properties } => {
                 self.edits.push(crate::editing::EditRequest::Apply(
                     xma_engine::Edit::SetTrialProperties { trial, properties },
@@ -1374,7 +1441,9 @@ impl XmaApp {
                 iterations,
                 initial,
             } => self.apply_optimisation(method, iterations, initial),
-            DialogResult::UndistortSequence(items) => self.start_undistort(items),
+            DialogResult::UndistortSequence { items, replace } => {
+                self.undistort_answer(items, replace);
+            }
             DialogResult::BlenderScene(spec) => self.start_blender_scene(*spec),
             DialogResult::Images(a) => self.images_answer(a),
             DialogResult::CamerasVisible(v) => {
@@ -1392,37 +1461,53 @@ impl XmaApp {
 
     pub(crate) fn begin_load(&mut self, path: &Path) {
         // MainWindow::loadProject: remember the folder and the file.
-        self.state.loading = true;
         self.settings.set_last_used_directory_from_file(path);
         let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         self.settings.add_to_recent_files(&abs.to_string_lossy());
         self.settings_dirty = true;
+        self.begin_load_untitled();
+    }
+
+    /// [`XmaApp::begin_load`] for a file that is not remembered.
+    fn begin_load_untitled(&mut self) {
+        self.state.loading = true;
         // A setting the project does not store takes this machine's default.
         self.session.base_settings = self.settings.algorithm_base();
         self.session.portal_workspace = self.settings.portal_workspace();
     }
 
-    /// Opens a project; when its recovery file is newer, asks first whether to open that
-    /// (ledger U54).
+    /// Opens a project; when it has recovery copies, asks first whether to open one of them
+    /// (ledger U54, U188).
     fn open_path(&mut self, path: &Path) {
-        if let Some(recovery) = crate::saving::newer_recovery(path) {
-            // The open project's own recovery file after "Don't Save" (the same file opened
-            // again): those changes were discarded, so it is not offered.
-            if self.discard_recovery.is_some()
-                && self.discard_recovery == self.session.doc.as_ref().map(|d| d.revision())
-                && self.recovery_file().as_deref() == Some(recovery.as_path())
-            {
-                self.remove_recovery_file(&recovery);
-                self.start_open(path, None);
-                return;
-            }
-            self.dialogs.open(Dialog::Recover {
-                project: path.to_path_buf(),
-                recovery,
-            });
-            return;
+        self.wait_for_autosave();
+        let mut copies = crate::saving::recovery_path(Some(path), None)
+            .map(|first| crate::saving::recoveries(&first))
+            .unwrap_or_default();
+        // The open project's own copy goes with it when it is closed (the same file opened
+        // again, after "Don't Save" for example): it is not offered.
+        if self.nothing_to_recover()
+            && let Some(own) = &self.autosave.own
+        {
+            copies.retain(|c| !crate::saving::same_file(&c.path, &own.path));
         }
-        self.start_open(path, None);
+        if copies.is_empty() {
+            self.start_open(path, None);
+        } else {
+            let saved = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            self.dialogs
+                .offer_recovery(path.to_path_buf(), saved, copies);
+        }
+    }
+
+    /// Opens the recovery copy of a dataset never saved.
+    fn start_open_untitled(&mut self, recovery: &Path) {
+        if self.session.doc.is_some() {
+            self.close_project();
+        }
+        self.begin_load_untitled();
+        let disable = self.settings.disable_image_search;
+        self.session
+            .start_load_untitled(recovery, &mut self.jobs, disable);
     }
 
     /// Closes the open project and starts loading `path` (from `read_from` instead, for a
@@ -1447,6 +1532,7 @@ impl XmaApp {
             missing,
             messages,
         } = r;
+        let files = self.session.take_files_read().unwrap_or_default();
         let doc = match result {
             Ok(d) => d,
             Err(e) => {
@@ -1475,6 +1561,10 @@ impl XmaApp {
             self.log.write(m, LogLevel::Output);
         }
         self.show_document(doc, videos, missing);
+        // A recovery copy that was opened is this window's from now on.
+        self.on_disk = files.project;
+        self.recovered = files.recovery.is_some();
+        self.autosave.own = files.recovery;
         // The lines of the load-time update (ledger A210), after the saved log.
         self.write_pending_console_lines();
     }
@@ -1523,6 +1613,7 @@ impl XmaApp {
         missing: Vec<crate::session::MissingVideo>,
     ) {
         self.facts = ProjectFacts::from_doc(&doc);
+        self.session.trial_keys = crate::session::TrialKey::of(&doc);
         self.state.reset_for_project(&doc);
         self.frames.project_opened(&doc);
         let n_trials = doc.project().trials.len();
@@ -1531,7 +1622,10 @@ impl XmaApp {
         self.seen_revision = Some(doc.changes());
         self.seen_trials = trial_ranges(&doc);
         self.was_modified = doc.is_modified();
-        self.autosave.reset();
+        self.autosave.new_document();
+        self.on_disk = None;
+        self.recovered = false;
+        self.undone = false;
         self.doc_generation += 1;
         self.discard_recovery = None;
         self.capped_lines_written.clear();
@@ -1580,20 +1674,20 @@ impl XmaApp {
         self.drop_long_edit();
         self.custom_references = [None; 4];
         self.seen_cameras.clear();
-        // The recovery file goes with a project closed without unsaved changes (ledger U54),
-        // or after "Don't Save" (ledger U61).
-        let discard = self.discard_recovery.take();
-        if let Some(doc) = &self.session.doc
-            && (!doc.is_modified() || discard == Some(doc.revision()))
-        {
-            self.remove_recovery(doc.path());
+        // This window's recovery file goes with a project closed without unsaved changes
+        // (ledger U54), or after "Don't Save" (ledger U61).
+        self.wait_for_autosave();
+        if self.nothing_to_recover() {
+            self.remove_own_recovery();
         }
+        self.discard_recovery = None;
+        self.on_disk = None;
         self.doc_generation += 1;
         self.capped_lines_written.clear();
         self.seen_revision = None;
         self.seen_trials.clear();
         self.was_modified = false;
-        self.autosave.reset();
+        self.autosave.new_document();
         self.session.close();
         self.frames.project_closed();
         self.facts = ProjectFacts::default();
@@ -1865,18 +1959,13 @@ impl XmaApp {
     }
 
     /// What the program does as it exits (eframe's `on_exit`): a tracking run is closed as
-    /// one undo step, a running autosave is waited for, and the recovery file is removed when
-    /// nothing is unsaved.
+    /// one undo step, a running autosave is waited for, and this window's recovery file is
+    /// removed when nothing is unsaved.
     pub fn shutdown(&mut self) {
         self.finish_tracking();
-        if let Some(out) = self.autosave.wait() {
-            self.autosave_done(out);
-        }
-        if let Some(doc) = &self.session.doc
-            && (!doc.is_modified() || self.discard_recovery == Some(doc.revision()))
-        {
-            let p = doc.path().map(Path::to_path_buf);
-            self.remove_recovery(p.as_deref());
+        self.wait_for_autosave();
+        if self.nothing_to_recover() {
+            self.remove_own_recovery();
         }
         self.save_settings();
     }

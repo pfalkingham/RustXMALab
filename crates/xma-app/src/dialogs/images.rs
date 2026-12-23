@@ -46,11 +46,12 @@ pub const DENOISE_FOLDER_TITLE: &str = "Save to Directory ";
 pub enum ImagesAnswer {
     /// "Denoise Images" in the Trial dialog of `trial`: the folder question follows.
     DenoiseAsked { trial: usize },
-    /// OK in DenoiseDialog.
+    /// OK in DenoiseDialog; `replace` once "Replace" was answered for the files it replaces.
     Denoise {
         trial: usize,
         folder: std::path::PathBuf,
         settings: DenoiseSettings,
+        replace: bool,
     },
 }
 
@@ -81,6 +82,7 @@ impl DenoiseDialog {
             trial: self.trial,
             folder: self.folder.clone(),
             settings: self.settings,
+            replace: false,
         })
     }
 

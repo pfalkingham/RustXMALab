@@ -34,8 +34,9 @@
 //! F34 to F39, A128): a resolution mismatch at creation (F34), calibration videos of
 //! different lengths (F35), trial videos of different lengths (F36), Change Trial Data's
 //! arrays and its rename on refusal (F37), Open with different calibration's missing checks
-//! (F38, both modes), the Default trial's uninitialised values (F39, both modes) and the
-//! external calibration's frame count (A128).
+//! (F38, both modes), the Default trial's uninitialised values (F39, both modes), the
+//! external calibration's frame count (A128), images of one name in a new dataset (F92) and
+//! a trial named "Default" (F93).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -149,6 +150,10 @@ pub const TRIAL_SIZE_REFUSED: &str = "Width and Height of the videos does is not
 /// The same for Change Trial Data (`ui/NewTrialDialog.cpp:149`).
 pub const TRIAL_CHANGE_SIZE_REFUSED: &str = "Width and Height of the videos does is not equal to the calibration images. Cannot change data for Trial.";
 
+/// The name of the Default trial, by which XMALab recognises it: no new trial may have it
+/// (ledger F93).
+pub(crate) const DEFAULT_TRIAL_NAME: &str = "Default";
+
 impl NewProjectSpec {
     /// `NewProjectDialog::isComplete` (C52).
     ///
@@ -234,7 +239,7 @@ impl NewTrialSpec {
     /// The New trial dialog's checks on OK (C56 and the row after C60): the name differs
     /// from every other trial's (`replacing`: the trial being changed, whose own name is
     /// allowed), every camera has files, every camera has as many files as the first. An
-    /// empty name is accepted, as in the C++.
+    /// empty name is accepted, as in the C++; "Default" is refused (ledger F93).
     ///
     /// Ported from ui/NewTrialDialog.cpp, NewTrialDialog::isComplete (`:202-249`), and
     /// ui/CameraBoxTrial.cpp, CameraBoxTrial::isComplete (`:110-121`). The camera boxes are
@@ -243,6 +248,16 @@ impl NewTrialSpec {
     /// # Errors
     /// The sentence of the C++ error dialog for the first check that fails.
     pub fn check(&self, project: &Project, replacing: Option<usize>) -> Result<(), String> {
+        self.check_in(project, replacing, xma_model::CppCompat::FIXED)
+    }
+
+    /// [`NewTrialSpec::check`] for a document's mode (ledger F93: XMALab 3 takes "Default").
+    fn check_in(
+        &self,
+        project: &Project,
+        replacing: Option<usize>,
+        compat: xma_model::CppCompat,
+    ) -> Result<(), String> {
         let name_taken = project
             .trials
             .iter()
@@ -252,6 +267,11 @@ impl NewTrialSpec {
             return Err(format!(
                 "Please choose another Trialname. A trial with the name {} already exists.",
                 self.name
+            ));
+        }
+        if self.name == DEFAULT_TRIAL_NAME && !compat.trial_named_default_accepted {
+            return Err(format!(
+                "Please choose another Trialname. {DEFAULT_TRIAL_NAME} is the name of the Default trial, which has no videos: XMALab 3 could not open a trial with this name properly."
             ));
         }
         if self.cameras.len() != project.cameras.len() {
@@ -299,6 +319,27 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// The name under which a camera's image `name` is stored next to those already `stored`
+/// (ledger F92): its own, or, when one of them has it, the name with `ending` and, if need
+/// be, a number (`cam1_grid.tif`, `cam1_grid_2.tif`), which is also none of the `given`
+/// names still to come. Names are compared without regard to case, which Windows file names
+/// ignore. (The points found in `cam1.tif` and `cam1.png` are kept apart by the writer.)
+/// [`crate::portal_summary`] finds the Portal's number of a renamed image by its first name.
+fn free_image_name(name: &str, ending: &str, stored: &[String], given: &[String]) -> String {
+    let in_use = |n: &str, list: &[String]| {
+        let n = n.to_lowercase();
+        list.iter().any(|o| o.to_lowercase() == n)
+    };
+    if !in_use(name, stored) {
+        return name.to_owned();
+    }
+    let (base, extension) = name.split_at(name.rfind('.').unwrap_or(name.len()));
+    std::iter::once(format!("{base}{ending}{extension}"))
+        .chain((2..).map(|k| format!("{base}{ending}_{k}{extension}")))
+        .find(|n| !in_use(n, stored) && !in_use(n, given))
+        .unwrap_or_else(|| name.to_owned())
 }
 
 /// The path as the dialogs give it: absolute.
@@ -529,6 +570,8 @@ fn source_of_new_trial() -> TrialSource {
     TrialSource {
         n_frames_from_file: true,
         recording_speed_from_file: true,
+        frames_unconfirmed: false,
+        imported_from: None,
         markers_without_element: Vec::new(),
     }
 }
@@ -631,6 +674,16 @@ impl Document {
             cam.flipped = box_.flipped;
             let mut sizes: Vec<(u32, u32)> = Vec::new();
             let mut cam_attachments = Vec::new();
+            // Ledger F92: the names of the images stored for this camera so far.
+            let mut stored: Vec<String> = Vec::new();
+            let given: Vec<String> = box_.images.iter().map(|p| file_name(p)).collect();
+            let own_name = |path: &Path, ending: &str, stored: &[String]| {
+                if compat.new_dataset_images_share_names {
+                    file_name(path)
+                } else {
+                    free_image_name(&file_name(path), ending, stored, &given)
+                }
+            };
             let first = &box_.images[0];
             if first.as_os_str().is_empty() {
                 cam.calibration_images
@@ -653,7 +706,8 @@ impl Document {
             } else {
                 for image in &box_.images {
                     let (w, h, data) = still_image(image, &vopts.compat)?;
-                    let name = file_name(image);
+                    let name = own_name(image, "", &stored);
+                    stored.push(name.clone());
                     sizes.push((w, h));
                     cam_attachments.push(attachment(format!("{}/{name}", cam.name), data));
                     cam.calibration_images.push(CalibrationImage::new(name));
@@ -664,7 +718,7 @@ impl Document {
                 && let Some(g) = &box_.grid
             {
                 let (w, h, data) = still_image(g, &vopts.compat)?;
-                let name = file_name(g);
+                let name = own_name(g, "_grid", &stored);
                 grid_size = Some((w, h));
                 cam_attachments.push(attachment(format!("{}/{name}", cam.name), data));
                 cam.undistortion = Some(UndistortionGrid {
@@ -843,7 +897,7 @@ impl Document {
             ));
         }
         spec.trial
-            .check(&project, None)
+            .check_in(&project, None, options.compat)
             .map_err(CreateError::Incomplete)?;
         let streams = open_streams(&spec.trial, options.compat).map_err(CreateError::Io)?;
         check_lengths(
@@ -991,9 +1045,9 @@ impl Document {
 /// Marker tracking shown (an update of the active trial). Videos of different lengths are
 /// refused (ledger F36; XMALab 3 mode: camera 0's length).
 pub(crate) fn new_trial(doc: &mut Document, spec: &NewTrialSpec) -> EditResult {
-    spec.check(&doc.project, None)
-        .map_err(EditError::Rejected)?;
     let compat = doc.compat();
+    spec.check_in(&doc.project, None, compat)
+        .map_err(EditError::Rejected)?;
     let streams = open_streams(spec, compat).map_err(|e| EditError::Io {
         path: spec
             .cameras
@@ -1013,7 +1067,34 @@ pub(crate) fn new_trial(doc: &mut Document, spec: &NewTrialSpec) -> EditResult {
     Ok(EditOutcome::none())
 }
 
-/// [`crate::Edit::AddDefaultTrial`] (C59).
+/// The first of "Trial 1 (2)", "Trial 1 (3)", ... that no trial of the project has and that
+/// is not in `reserved` (ledger F90).
+pub(crate) fn free_trial_name(doc: &Document, name: &str, reserved: &[String]) -> Option<String> {
+    let trials = &doc.project.trials;
+    (2..)
+        .map(|k| format!("{name} ({k})"))
+        .find(|n| !reserved.contains(n) && trials.iter().all(|t| t.name != *n))
+}
+
+/// Before the Default trial joins the project: an ordinary trial of its name gets a free one
+/// ([`free_trial_name`]), since a project with both could not be saved (ledger F93; XMALab 3
+/// mode: nothing). Returns the message that says so.
+pub(crate) fn free_the_default_name(doc: &mut Document, reserved: &[String]) -> Option<String> {
+    if doc.compat().trial_named_default_accepted {
+        return None;
+    }
+    let ordinary = |t: &Arc<Trial>| t.name == DEFAULT_TRIAL_NAME && !t.is_default;
+    let i = doc.project.trials.iter().position(ordinary)?;
+    let name = free_trial_name(doc, DEFAULT_TRIAL_NAME, reserved)?;
+    let message = format!(
+        "The trial \"{DEFAULT_TRIAL_NAME}\" of this project is now called \"{name}\": that name is kept for the Default trial."
+    );
+    Arc::make_mut(&mut doc.project.trials[i]).name = name;
+    Some(message)
+}
+
+/// [`crate::Edit::AddDefaultTrial`] (C59). An ordinary trial named "Default" gets another
+/// name ([`free_the_default_name`]).
 ///
 /// Ported from ui/NewTrialDialog.cpp, NewTrialDialog::on_pushButton_Default_clicked
 /// (`:274-284`; the button is disabled when a Default trial exists or the project has no
@@ -1031,9 +1112,13 @@ pub(crate) fn add_default_trial(doc: &mut Document) -> EditResult {
             "a project without calibration has no Default trial".to_owned(),
         ));
     }
+    let messages = free_the_default_name(doc, &[]).into_iter().collect();
     let index = doc.push_trial(Trial::default_trial());
     doc.activate_new_trial(index);
-    Ok(EditOutcome::none())
+    Ok(EditOutcome {
+        messages,
+        ..EditOutcome::none()
+    })
 }
 
 /// [`crate::Edit::ChangeTrialData`] (C61): the trial dialog's "Change Trial Data".
@@ -1061,9 +1146,9 @@ pub(crate) fn change_trial_data(
             "the Default trial has no videos to change".to_owned(),
         ));
     }
-    spec.check(&doc.project, Some(trial))
-        .map_err(EditError::Rejected)?;
     let compat = doc.compat();
+    spec.check_in(&doc.project, Some(trial), compat)
+        .map_err(EditError::Rejected)?;
     let streams = open_streams(spec, compat).map_err(|e| EditError::Io {
         path: spec
             .cameras
@@ -1084,7 +1169,19 @@ pub(crate) fn change_trial_data(
         return Err(EditError::Rejected(TRIAL_CHANGE_SIZE_REFUSED.to_owned()));
     }
     let n = streams.first().map_or(0, |s| s.frames);
+    let fps = streams.first().map_or(0.0, |s| s.fps);
+    // Ledger F91: the count is these files' now, and so is a speed that was another video's.
+    let unconfirmed = (doc.extras.trial_sources.get(trial)).is_some_and(|s| s.frames_unconfirmed);
+    let mut speed = None;
+    if unconfirmed {
+        let source = &mut doc.extras_mut().trial_sources[trial];
+        source.frames_unconfirmed = false;
+        speed = (!source.recording_speed_from_file).then_some(fps);
+    }
     let t = Arc::make_mut(&mut doc.project.trials[trial]);
+    if let Some(speed) = speed {
+        t.recording_speed = speed;
+    }
     t.name = spec.name.clone();
     t.videos = streams
         .into_iter()

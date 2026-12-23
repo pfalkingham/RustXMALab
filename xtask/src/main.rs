@@ -222,3 +222,21 @@ fn run_depcheck(root: &Path, metadata_file: Option<&Path>) -> Result<(), String>
         Err(msg)
     }
 }
+
+/// The text of a file that only tests read, `rel` relative to this crate's folder. A checkout
+/// of the program alone does not hold these files: then `None`, with a printed line, unless
+/// `XMA_REQUIRE_ORACLE` is 1, as for the reference data.
+#[cfg(test)]
+fn test_file(rel: &str) -> Option<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+    if path.is_file() {
+        return Some(std::fs::read_to_string(&path).expect("a readable test file"));
+    }
+    assert!(
+        !std::env::var("XMA_REQUIRE_ORACLE").is_ok_and(|v| v == "1"),
+        "{} is not present and XMA_REQUIRE_ORACLE=1",
+        path.display()
+    );
+    eprintln!("{} is not present; skipping", path.display());
+    None
+}

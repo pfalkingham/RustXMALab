@@ -79,7 +79,10 @@ script older than format 2 refuses a format 2 file.
 Bodies go into the sub-collection "Rigid bodies", points into "Points". A body is keyed
 (location, rotation_euler in XYZ order with each frame's angles chosen close to the frame
 before, scale) at each frame with a pose; hide_viewport and hide_render are keyed where
-it has none, so it is not seen gliding through frames without a pose.
+it has none, on the Empty and on its mesh (Blender does not hide an object's children with
+it), so that neither is seen at frames without a pose. The key before such frames is held
+(constant interpolation): made visible there, a body stands at its last pose and does not
+glide to the next.
 
 Units are the calibration object's, unchanged.
 
@@ -357,6 +360,7 @@ def load_image(base, img):
     image = bpy.data.images.load(path, check_existing=True)
     if img.get("sequence"):
         image.source = "SEQUENCE"
+    image.reload()  # one an earlier run loaded may have been replaced on disk since
     return image
 
 
@@ -466,21 +470,6 @@ def make_camera(coll, base, c):
     return ob, image
 
 
-def key_hidden(ob, frames_hidden):
-    """Keys hide_viewport and hide_render where the hidden state changes."""
-    last = None
-    for f, hidden in frames_hidden:
-        if hidden == last:
-            continue
-        ob.hide_viewport = hidden
-        ob.hide_render = hidden
-        ob.keyframe_insert("hide_viewport", frame=f)
-        ob.keyframe_insert("hide_render", frame=f)
-        last = hidden
-    ob.hide_viewport = False
-    ob.hide_render = False
-
-
 def fcurves_of(ob):
     """The object's F-curves (Blender 4.4 and later keep them in a slot's channel bag)."""
     ad = ob.animation_data
@@ -503,13 +492,98 @@ def mark_action(ob):
         mark(ad.action)
 
 
-def set_interpolation(ob):
-    """Linear between pose keys (no overshoot between measured frames), constant for the
-    hidden state."""
+def new_fcurve(ob, path, index):
+    """A new F-curve without keys for one component of the property `path`, in the object's
+    action (made here if it has none), named and grouped as keyframe_insert does it. None
+    where this Blender offers neither way of making one."""
+    ad = ob.animation_data_create()
+    if ad.action is None:
+        ad.action = bpy.data.actions.new(ob.name + "Action")
+    act = ad.action
+    group = "" if path.startswith("hide") else "Object Transforms"
+    try:
+        if hasattr(act, "fcurve_ensure_for_datablock"):  # Blender 4.4 and later
+            known = act.bl_rna.functions["fcurve_ensure_for_datablock"].parameters
+            kw = {"group_name": group} if "group_name" in known else {}
+            return act.fcurve_ensure_for_datablock(ob, path, index=index, **kw)
+        if hasattr(act, "fcurves"):  # before 4.4
+            return act.fcurves.new(path, index=index, action_group=group)
+    except (TypeError, RuntimeError):  # other arguments or rules than those known here
+        pass
+    return None
+
+
+def enum_number(prop, name):
+    """The number foreach_set takes for the value `name` of a key's property."""
+    return bpy.types.Keyframe.bl_rna.properties[prop].enum_items[name].value
+
+
+def add_keys(ob, path, frames, values, interpolation):
+    """Keys the property `path` of `ob` at `frames` (ascending) with `values` (one sequence
+    per frame, one F-curve per component) and `interpolation` (one name per key). Each
+    F-curve is filled at once: keyframe_insert, one key at a time, takes a time that grows
+    with the square of the number of frames."""
+    n = len(frames)
+    if n == 0:
+        return
+    kinds = [enum_number("interpolation", i) for i in interpolation]
+    handles = enum_number("handle_left_type",
+                          bpy.context.preferences.edit.keyframe_new_handle_type)
+    for i in range(len(values[0])):
+        fc = new_fcurve(ob, path, i)
+        if fc is None:
+            break
+        co = [0.0] * (2 * n)
+        co[0::2] = frames
+        co[1::2] = [v[i] for v in values]
+        keys = fc.keyframe_points
+        keys.add(n)
+        keys.foreach_set("co", co)
+        keys.foreach_set("interpolation", kinds)
+        for side, d in (("handle_left", -1.0), ("handle_right", 1.0)):
+            keys.foreach_set(side + "_type", [handles] * n)
+            co[0::2] = [f + d for f in frames]
+            keys.foreach_set(side, co)
+        fc.update()  # places the handles where there is more than one key
+        if not path.startswith("hide"):
+            fc.color_mode = "AUTO_RGB"
+    else:
+        return
+    # The slow way, for a Blender where F-curves are made in some other manner.
+    for f, v in zip(frames, values):
+        setattr(ob, path, v if len(v) > 1 else v[0])
+        ob.keyframe_insert(path, frame=f)
     for fc in fcurves_of(ob):
-        constant = fc.data_path.startswith("hide")
-        for k in fc.keyframe_points:
-            k.interpolation = "CONSTANT" if constant else "LINEAR"
+        if fc.data_path == path:
+            for k, i in zip(fc.keyframe_points, interpolation):
+                k.interpolation = i
+
+
+def key_hidden(ob, first, poses):
+    """Keys hide_viewport and hide_render where the hidden state changes: hidden at the
+    frames (from `first`) whose entry of `poses` is None."""
+    frames, hidden = [], []
+    for k, p in enumerate(poses):
+        if not hidden or hidden[-1][0] != (p is None):
+            frames.append(first + k)
+            hidden.append([p is None])
+    for path in ("hide_viewport", "hide_render"):
+        add_keys(ob, path, frames, hidden, ["CONSTANT"] * len(frames))
+    mark_action(ob)
+
+
+def key_poses(ob, first, paths, poses):
+    """Keys the properties `paths` at the frames (from `first`) whose entry of `poses` is
+    not None but a tuple of their values, and hides the object at the others. Linear
+    between keys (no overshoot between measured frames), held where frames without a pose
+    follow."""
+    at = [k for k, p in enumerate(poses) if p is not None]
+    frames = [first + k for k in at]
+    interpolation = ["CONSTANT" if k + 1 < len(poses) and poses[k + 1] is None else "LINEAR"
+                     for k in at]
+    for i, path in enumerate(paths):
+        add_keys(ob, path, frames, [poses[k][i] for k in at], interpolation)
+    key_hidden(ob, first, poses)
 
 
 def import_obj(path):
@@ -537,25 +611,18 @@ def make_body(coll, base, b, size):
     ob["xma_filtered"] = bool(b.get("filtered", False))
     first = int(b["first_frame"])
     prev = None
-    hidden = []
-    for k, m in enumerate(b.get("matrices") or []):
-        f = first + k
-        hidden.append((f, m is None))
+    poses = []
+    for m in b.get("matrices") or []:
         if m is None:
+            poses.append(None)
             continue
         M = Matrix([list(map(float, row)) for row in m])
         loc, rot, scale = M.decompose()
         eul = rot.to_matrix().to_euler("XYZ", prev) if prev is not None else \
             rot.to_matrix().to_euler("XYZ")
         prev = eul
-        ob.location = loc
-        ob.rotation_euler = eul
-        ob.scale = scale
-        for path in ("location", "rotation_euler", "scale"):
-            ob.keyframe_insert(path, frame=f)
-    key_hidden(ob, hidden)
-    set_interpolation(ob)
-    mark_action(ob)
+        poses.append((loc, eul, scale))
+    key_poses(ob, first, ("location", "rotation_euler", "scale"), poses)
     mesh = b.get("mesh")
     if mesh:
         path = os.path.join(base, mesh["path"])
@@ -590,6 +657,10 @@ def make_body(coll, base, b, size):
                 me["xma_body"] = int(b.get("number", 0))
                 me["xma_mesh_source"] = mesh.get("source", "")
                 me.data["xma_mesh_path"] = mesh["path"]
+                # Blender hides an object without hiding its children. A mesh that is never
+                # hidden gets no keys, which would undo the user's own hiding of it.
+                if None in poses:
+                    key_hidden(me, first, poses)
     return ob
 
 
@@ -601,18 +672,9 @@ def make_point(coll, p, size):
     ob.empty_display_size = size
     ob["xma_marker"] = int(p.get("number", 0))
     ob["xma_filtered"] = bool(p.get("filtered", False))
-    first = int(p["first_frame"])
-    hidden = []
-    for k, xyz in enumerate(p.get("positions") or []):
-        f = first + k
-        hidden.append((f, xyz is None))
-        if xyz is None:
-            continue
-        ob.location = [float(v) for v in xyz]
-        ob.keyframe_insert("location", frame=f)
-    key_hidden(ob, hidden)
-    set_interpolation(ob)
-    mark_action(ob)
+    poses = [None if xyz is None else ([float(v) for v in xyz],)
+             for xyz in p.get("positions") or []]
+    key_poses(ob, int(p["first_frame"]), ("location",), poses)
     return ob
 
 
@@ -686,10 +748,7 @@ def main():
     target = save if os.path.isabs(save) else os.path.join(base, save)
     target = os.path.abspath(target)
     blend_dir = os.path.dirname(target)
-    for image, _ in images:
-        image.filepath = "//" + os.path.relpath(bpy.path.abspath(image.filepath),
-                                                blend_dir).replace(os.sep, "/")
-    if "--pack" in args:
+    if "--pack" in args:  # before the paths are relative to a .blend that is not there yet
         for image, seq in images:
             if seq:
                 log("not packed (Blender cannot pack an image sequence): " + image.name)
@@ -699,6 +758,11 @@ def main():
                 log("packed " + image.name)
             except RuntimeError as e:
                 log("not packed: %s: %s" % (image.name, e))
+    for image, _ in images:
+        image.filepath = "//" + os.path.relpath(bpy.path.abspath(image.filepath),
+                                                blend_dir).replace(os.sep, "/")
+        for packed in image.packed_files:  # where Blender would unpack it to
+            packed.filepath = image.filepath
     bpy.ops.wm.save_as_mainfile(filepath=target, relative_remap=True)
     log("saved " + target)
 

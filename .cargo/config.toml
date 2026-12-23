@@ -1,2 +1,9 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+# Builds target/quick/rustxmalab, for trying a change (see [profile.quick] in Cargo.toml).
+quick = "build --profile quick --package xma-app"
+
+# The Visual C++ runtime is linked into the Windows programs, so that they start on a computer
+# without the Visual C++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

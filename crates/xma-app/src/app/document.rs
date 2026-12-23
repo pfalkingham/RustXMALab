@@ -10,9 +10,10 @@ use xma_engine::tracking::{self, Placement, TrackError, TrackRun};
 use xma_engine::{Document, EditResult};
 
 use super::XmaApp;
+use crate::dialogs::{Dialog, DialogResult, replace};
 use crate::editing::{self, EditRequest, ErrorReport, TrackingRun, TrialFiles};
 use crate::log::LogLevel;
-use crate::saving::{self, AutosaveOutcome, SaveJob, SaveKind};
+use crate::saving::{self, AutosaveOutcome, SaveFailure, SaveJob, SaveKind};
 use crate::session::document_title;
 use crate::state::{Changes, ProjectFacts, TrialView};
 
@@ -42,6 +43,41 @@ pub(super) fn trial_ranges(doc: &Document) -> Vec<(usize, usize, usize)> {
         .iter()
         .map(|t| (t.start_frame, t.end_frame, t.n_frames))
         .collect()
+}
+
+/// The text about files a save left out (`SaveReport::dropped`); `kept` is the recovery copy
+/// that stays.
+fn dropped_text(path: &Path, dropped: &[String], kept: Option<&Path>) -> String {
+    const SHOWN: usize = 12;
+    let mut text = format!(
+        "{} was written, but these files of the dataset are not in it:\n",
+        path.display()
+    );
+    for f in dropped.iter().take(SHOWN) {
+        text.push_str(&format!("\n{f}"));
+    }
+    if dropped.len() > SHOWN {
+        text.push_str(&format!(
+            "\nand {} more (see the Console)",
+            dropped.len() - SHOWN
+        ));
+    }
+    text.push_str("\n\nThe dataset stays open: correct what is named here and save again.");
+    if let Some(k) = kept {
+        text.push_str(&format!("\nThe recovery copy {} is kept.", k.display()));
+    }
+    text
+}
+
+/// The file name [`XmaApp::ask_save_path`] proposes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SaveName {
+    /// Save dataset as: the dataset's own.
+    Own,
+    /// "Save under another name..." for a file changed on disk: one that no file has.
+    Other,
+    /// Save subdataset as.
+    Subset,
 }
 
 impl XmaApp {
@@ -93,6 +129,15 @@ impl XmaApp {
                 }
                 let res = self.doc_mut().apply(&edit);
                 self.edit_result(res);
+                // Also when the trial's file names stay as they were, which is no change of
+                // the project: the files can have been written again (ledger V39).
+                if matches!(
+                    edit,
+                    xma_engine::Edit::ChangeTrialData { .. }
+                        | xma_engine::Edit::ChangeTrialDataFromPortal { .. }
+                ) {
+                    self.frames.files_replaced();
+                }
             }
             EditRequest::ApplyAll { label, edits } => {
                 if tracking {
@@ -517,6 +562,18 @@ impl XmaApp {
         // were deleted, imported or brought back by undo (`follow_trial_list`).
         let old_active = self.state.active_trial;
         let moved = self.follow_trial_list();
+        // An undo or redo puts back the trials as the snapshot holds them, the one on screen
+        // too, whose rigid bodies may not have been computed then: it is brought up to date
+        // as when it is selected (ledger U189; no undo step). A trial that moved, or that is
+        // shown instead of one gone, follows below.
+        if std::mem::take(&mut self.undone)
+            && moved.is_none()
+            && let Some(t) = self.state.active_trial
+            && let Some(doc) = self.session.doc.as_mut()
+            && t < doc.project().trials.len()
+        {
+            doc.select_trial(t);
+        }
         let Some(doc) = &self.session.doc else {
             return;
         };
@@ -524,6 +581,7 @@ impl XmaApp {
         if facts != self.facts {
             self.facts = facts;
         }
+        self.session.trial_keys = crate::session::TrialKey::of(doc);
         // The cameras changed (a calibration edit, its undo or redo): the derived images
         // and the views' cached grid and calibration points are made again.
         let cameras = camera_ids(doc);
@@ -634,16 +692,6 @@ impl XmaApp {
         }
     }
 
-    /// Removes a recovery file, writing a failure to the Console.
-    pub(super) fn remove_recovery_file(&self, path: &Path) {
-        if let Err(e) = saving::remove_recovery(path) {
-            self.log.error(format!(
-                "Cannot remove the recovery file {}: {e}",
-                path.display()
-            ));
-        }
-    }
-
     /// The window title: the project's name, `*` while it has unsaved changes.
     pub(super) fn compute_title(&self) -> String {
         match &self.session.doc {
@@ -656,25 +704,99 @@ impl XmaApp {
     // Saving.
 
     /// The file dialog of Save As and Save subdataset as (`MainWindow::saveProjectAs`):
-    /// "Save dataset as", starting at the project's file or the last used folder, `.xma`
-    /// appended when the name has neither `.xma` nor `.zip`; the folder and the file are
-    /// remembered (last used folder, recent files) before saving, as the C++ does.
-    pub(super) fn choose_save_path(&mut self) -> Option<PathBuf> {
-        let start = self
-            .session
-            .doc
-            .as_ref()
-            .and_then(|d| d.path().map(Path::to_path_buf))
-            .or_else(|| self.last_dir());
-        let chosen = self
+    /// "Save dataset as", starting at the project's file (at another name for a subdataset,
+    /// `<name>_subset.xma`, and for a file changed on disk, `<name>_2.xma`) or the last used
+    /// folder, `.xma` appended when the name has neither `.xma` nor `.zip`. A name the save may not use is refused; a file that exists
+    /// under the completed name is asked about; then [`XmaApp::save_to`].
+    pub(super) fn ask_save_path(&mut self, name: SaveName) {
+        let subset = name == SaveName::Subset;
+        // What waits for this save goes with it, and is dropped when none is made.
+        let then = self.after_save.take().filter(|_| !subset);
+        let own = self.session.doc.as_ref().and_then(|d| d.path());
+        let start = own.map(|p| {
+            let copy_of = saving::recovery_copy_of(p);
+            let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+            match (name, copy_of) {
+                (SaveName::Subset, base) => {
+                    p.with_file_name(format!("{}_subset.xma", base.as_deref().unwrap_or(&stem)))
+                }
+                (_, Some(base)) => p.with_file_name(format!("{base}_recovered.xma")),
+                (SaveName::Own, None) => p.to_path_buf(),
+                (SaveName::Other, None) => {
+                    let ext = p.extension().unwrap_or_default().to_string_lossy();
+                    (2..)
+                        .map(|n| p.with_file_name(format!("{stem}_{n}.{ext}")))
+                        .find(|p| !p.exists())
+                        .expect("a free name")
+                }
+            }
+        });
+        let start = start.or_else(|| self.last_dir());
+        let Some(chosen) = self
             .file_chooser
-            .save_file("Save dataset as", start.as_deref())?;
-        let path = saving::ensure_extension(chosen);
-        let abs = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
-        self.settings.set_last_used_directory_from_file(&abs);
-        self.settings.add_to_recent_files(&abs.to_string_lossy());
+            .save_file("Save dataset as", start.as_deref())
+        else {
+            return;
+        };
+        let (path, exists) = saving::complete_name(chosen, &saving::DATASET_EXTENSIONS);
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if let Some(m) = self.save_name_refused(&path, subset) {
+            self.dialogs.error(m);
+            return;
+        }
+        let message = exists.then(|| replace::file_text(&path));
+        let to = DialogResult::SaveTo { path, subset, then };
+        match message {
+            Some(message) => self.dialogs.open(Dialog::Replace {
+                message,
+                then: Box::new(to),
+            }),
+            None => self.dialog_result(to),
+        }
+    }
+
+    /// Why the dataset (or a part of it, `subset`) may not be saved as `path`.
+    fn save_name_refused(&self, path: &Path, subset: bool) -> Option<String> {
+        let own = self.session.doc.as_ref().and_then(|d| d.path());
+        if subset && own.is_some_and(|o| saving::same_file(o, path)) {
+            return Some(format!(
+                "{} is the open dataset's own file: saving only some of its trials there would \
+                 delete the others.\nChoose another name for the subdataset.",
+                path.display()
+            ));
+        }
+        saving::recovery_copy_of(path).map(|_| {
+            format!(
+                "{} has a name the program uses for recovery copies, which it replaces and \
+                 removes by itself.\nChoose another name.",
+                path.display()
+            )
+        })
+    }
+
+    /// Saves to a file chosen in [`XmaApp::ask_save_path`]: the folder and the file are
+    /// remembered (last used folder, recent files) before saving, as the C++ does. A
+    /// subdataset's trials are asked for first (`TrialSelectorDialog`).
+    pub(super) fn save_to(
+        &mut self,
+        path: PathBuf,
+        subset: bool,
+        then: Option<crate::actions::Action>,
+    ) {
+        self.settings.set_last_used_directory_from_file(&path);
+        self.settings.add_to_recent_files(&path.to_string_lossy());
         self.settings_dirty = true;
-        Some(abs)
+        if subset {
+            let names = self.facts.trial_names.clone();
+            self.dialogs.open(Dialog::TrialSelector {
+                path,
+                names,
+                selected: std::collections::BTreeSet::new(),
+            });
+        } else {
+            self.after_save = then;
+            self.start_save(path, SaveKind::SaveAs);
+        }
     }
 
     /// Starts a save of a copy of the document on a worker thread.
@@ -694,6 +816,7 @@ impl XmaApp {
             doc.clone(),
             path,
             kind,
+            self.on_disk.clone(),
             self.settings.recompute_when_saving,
             &mut self.jobs,
         ));
@@ -725,9 +848,13 @@ impl XmaApp {
     }
 
     /// `MainWindow::saveProjectFinished`, and what XMALab 3 does not: the document takes
-    /// the saved state, a failure is reported and changes nothing (ledger U54).
+    /// the saved state, a failure is reported and changes nothing (ledger U54). A save that
+    /// left files out is reported too: what waited for it (closing, quitting) is dropped, so
+    /// that the user can act on it, and the recovery copy is kept (ledger U190).
     fn save_done(&mut self, out: saving::SaveOutcome) {
         let after = self.after_save.take();
+        // A recovery copy still being written belongs to the state before this save.
+        self.wait_for_autosave();
         match out.result {
             Ok((mut saved, report)) => {
                 // Ledger A210: the lines of the poses "RecomputeWhenSaving" computed on the
@@ -739,10 +866,11 @@ impl XmaApp {
                     self.log
                         .error(format!("Not saved in {}: {f}", out.path.display()));
                 }
-                if matches!(out.kind, SaveKind::Save | SaveKind::SaveAs)
+                let mut kept = None;
+                if !matches!(out.kind, SaveKind::Subset(_))
                     && let Some(doc) = self.session.doc.as_mut()
                 {
-                    let old = doc.path().map(Path::to_path_buf);
+                    let file_before = doc.path().map(Path::to_path_buf).unwrap_or_default();
                     // `changes` also moves for what is not an undo step (a trial selected
                     // in the frame the save started, review 12c), which the revision does not
                     // see: that change is kept, and the document is marked saved at the
@@ -759,18 +887,34 @@ impl XmaApp {
                         doc.mark_saved_at(out.revision);
                     }
                     let modified = doc.is_modified();
+                    let new_file = (file_before != out.path).then_some(out.path.as_path());
                     self.was_modified = modified;
+                    self.on_disk = out.stamp;
+                    self.recovered = false;
                     self.autosave.reset();
-                    if !modified {
-                        self.remove_recovery(old.as_deref());
-                        self.remove_recovery(Some(&out.path));
+                    self.autosave.keep = !report.dropped.is_empty();
+                    if self.autosave.keep {
+                        kept = self.autosave.keep_copy(new_file);
+                    } else if modified {
+                        self.autosave.keep_copy(new_file);
+                    } else {
+                        self.remove_own_recovery();
                     }
                 }
-                if let Some(a) = after {
+                if !report.dropped.is_empty() {
+                    self.dialogs.open(Dialog::Message {
+                        title: "Not everything was saved".into(),
+                        text: dropped_text(&out.path, &report.dropped, kept.as_deref()),
+                    });
+                } else if let Some(a) = after {
                     self.actions.push(a);
                 }
             }
-            Err(e) => {
+            Err(SaveFailure::ChangedOnDisk) => self.dialogs.open(Dialog::ChangedOnDisk {
+                path: out.path,
+                then: after,
+            }),
+            Err(SaveFailure::Error(e)) => {
                 let msg = format!("Could not save {}: {e}", out.path.display());
                 self.log.error(msg.clone());
                 self.dialogs.error(format!(
@@ -784,28 +928,49 @@ impl XmaApp {
     // Autosave.
 
     /// The folder for the recovery file of a project never saved: the settings folder.
-    fn recovery_dir(&self) -> Option<PathBuf> {
+    pub(super) fn recovery_dir(&self) -> Option<PathBuf> {
         self.settings_path
             .as_ref()
             .and_then(|p| p.parent().map(Path::to_path_buf))
     }
 
-    /// The recovery file of the open document.
+    /// The recovery file of the open document: this window's copy, or the first name for one
+    /// (another window's copy may have it, `crate::saving`).
     #[must_use]
     pub fn recovery_file(&self) -> Option<PathBuf> {
         let doc = self.session.doc.as_ref()?;
-        saving::recovery_path(doc.path(), self.recovery_dir().as_deref())
+        match &self.autosave.own {
+            Some(o) => Some(o.path.clone()),
+            None => saving::recovery_path(doc.path(), self.recovery_dir().as_deref()),
+        }
     }
 
-    pub(super) fn remove_recovery(&self, project: Option<&Path>) {
-        if let Some(r) = saving::recovery_path(project, self.recovery_dir().as_deref())
-            && let Err(e) = saving::remove_recovery(&r)
+    /// Removes this window's recovery copy; one that another window has written since is not
+    /// this window's any more and stays (ledger U188), as does the one a save that left files
+    /// out has promised to keep (U190).
+    pub(super) fn remove_own_recovery(&mut self) {
+        if !self.autosave.keep
+            && let Some(own) = self.autosave.own.take()
+            && own.is_ours()
+            && let Err(e) = saving::remove_recovery(&own.path)
         {
             self.log.error(format!(
                 "Cannot remove the recovery file {}: {e}",
-                r.display()
+                own.path.display()
             ));
         }
+    }
+
+    /// Whether the open document can go without its recovery copy: nothing is unsaved, or
+    /// "Don't Save" was answered for it as it is (ledger U54, U61), and the last save left
+    /// nothing out (U190).
+    pub(super) fn nothing_to_recover(&self) -> bool {
+        !self.autosave.keep
+            && self
+                .session
+                .doc
+                .as_ref()
+                .is_some_and(|d| !d.is_modified() || self.discard_recovery == Some(d.revision()))
     }
 
     /// Starts an autosave when one is due; asks for a repaint when one will be.
@@ -820,11 +985,8 @@ impl XmaApp {
         {
             return;
         }
-        match self.autosave.due_in(
-            self.settings.autosave_minutes,
-            doc.is_modified(),
-            doc.revision(),
-        ) {
+        let minutes = self.settings.autosave_minutes;
+        match self.autosave.due_in(minutes, doc.is_modified()) {
             Some(d) if d.is_zero() => {
                 self.autosave_now();
             }
@@ -836,20 +998,22 @@ impl XmaApp {
     /// Starts an autosave at once if the document has unsaved changes (the timer calls it;
     /// tests too). Returns whether one started.
     pub fn autosave_now(&mut self) -> bool {
-        let Some(path) = self.recovery_file() else {
+        let Some(doc) = &self.session.doc else {
             return false;
         };
-        let Some(doc) = &self.session.doc else {
+        let Some(path) = saving::recovery_path(doc.path(), self.recovery_dir().as_deref()) else {
             return false;
         };
         if !doc.is_modified() || doc.step_open() || self.autosave.is_running() {
             return false;
         }
-        self.autosave.start(doc.clone(), path);
+        if let Some(failed) = self.autosave.start(doc.clone(), path) {
+            self.autosave_done(failed);
+        }
         true
     }
 
-    /// Waits for a running autosave and handles its result (tests).
+    /// Waits for a running autosave and handles its result.
     pub fn wait_for_autosave(&mut self) {
         if let Some(out) = self.autosave.wait() {
             self.autosave_done(out);
@@ -864,25 +1028,43 @@ impl XmaApp {
 
     pub(super) fn autosave_done(&mut self, out: AutosaveOutcome) {
         match out.result {
-            Ok(()) => {
+            Ok(own) => {
                 self.autosave.last_error = None;
                 self.autosave.written = Some(out.revision);
-                // Saved or closed meanwhile: the copy is not wanted.
-                let still_wanted = self.session.doc.as_ref().is_some_and(Document::is_modified)
-                    && self.recovery_file().as_deref() == Some(out.path.as_path());
-                if !still_wanted && let Err(e) = saving::remove_recovery(&out.path) {
-                    self.log.error(format!(
-                        "Cannot remove the recovery file {}: {e}",
-                        out.path.display()
-                    ));
+                self.autosave.own = Some(own);
+                // Nothing unsaved any more (an undo): the copy is not wanted. (After a redo
+                // it is missed at the next interval, and written again.)
+                if !self.session.doc.as_ref().is_some_and(Document::is_modified) {
+                    self.remove_own_recovery();
                 }
             }
             Err(e) => {
-                if self.autosave.last_error.as_deref() != Some(e.as_str()) {
-                    self.log
-                        .error(format!("Autosave to {} failed: {e}", out.path.display()));
+                if self.autosave.last_error.as_deref() != Some(e.text.as_str()) {
+                    self.log.error(format!(
+                        "Autosave to {} failed: {}",
+                        e.path.display(),
+                        e.text
+                    ));
+                    // Said where it is seen, once, since Save will fail too: the dataset
+                    // cannot be saved as it is (ledger U190), or its folder is gone.
+                    let folder = e.path.parent().filter(|d| !d.is_dir());
+                    if e.refused {
+                        self.dialogs.error(format!(
+                            "No recovery copy can be written, and the dataset cannot be saved \
+                             as it is: {}",
+                            e.text
+                        ));
+                    } else if let Some(d) = folder {
+                        self.dialogs.error(format!(
+                            "No recovery copy can be written: the folder {} is not there any \
+                             more. It was renamed, moved or removed, or its drive is not \
+                             connected.\nUntil it is back, save the dataset in another folder \
+                             (File > Save dataset as).",
+                            d.display()
+                        ));
+                    }
                 }
-                self.autosave.last_error = Some(e);
+                self.autosave.last_error = Some(e.text);
             }
         }
     }

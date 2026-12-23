@@ -15,7 +15,9 @@
 //! - `TrialDialog` ([`trial`]): the workspace bar's trial settings.
 //! - Two prompts XMALab 3 does not have (parity ledger U53, U54): "Save changes?" (Save,
 //!   Don't Save, Cancel) before closing, opening or quitting with unsaved changes, and the
-//!   offer to open a project's newer recovery file.
+//!   offer to open a recovery copy ([`recover`]).
+//! - The questions before a file is replaced ([`replace`], ledger U186, U187), also not
+//!   in XMALab 3.
 //! - `BlenderSceneDialog` ([`blender_scene`]), new in RustXMALab (ledger U176).
 //!
 //! The dialogs XMALab 3 opens with `show()` as non-modal windows (Help, Project Metadata,
@@ -51,6 +53,8 @@ pub mod point_import_export;
 pub mod points;
 pub mod portal;
 pub mod portal_metadata;
+pub mod recover;
+pub mod replace;
 pub mod rigid_body;
 pub mod settings_dialog;
 pub mod status_colors;
@@ -159,10 +163,24 @@ pub enum Dialog {
         name: String,
         then: Action,
     },
-    /// A project's recovery file is newer than the project file (ledger U54).
+    /// A project has recovery copies (ledger U54, U188): [`Dialogs::offer_recovery`], which
+    /// also keeps the list of them ([`recover`]).
     Recover {
+        /// Empty for datasets never saved.
         project: std::path::PathBuf,
+        /// The copy chosen.
         recovery: std::path::PathBuf,
+    },
+    /// Files exist that `then`, the answer to "Replace", replaces ([`replace`]).
+    Replace {
+        message: String,
+        then: Box<DialogResult>,
+    },
+    /// The project's file is not what this window opened or last saved ([`replace`]).
+    ChangedOnDisk {
+        path: std::path::PathBuf,
+        /// What waits for the save.
+        then: Option<Action>,
     },
     /// `TrialSelectorDialog`: the trials to save to `path` (File > Save subdataset as).
     TrialSelector {
@@ -271,7 +289,27 @@ pub enum DialogResult {
         project: std::path::PathBuf,
         recovery: std::path::PathBuf,
         recovered: bool,
+        /// Every copy offered.
+        copies: Vec<crate::saving::RecoveryCopy>,
     },
+    /// The file to save to, after the file dialog and the question about a file that exists:
+    /// Save As, or a subdataset (whose trials are asked for next).
+    SaveTo {
+        path: std::path::PathBuf,
+        subset: bool,
+        /// What waits for the save.
+        then: Option<Action>,
+    },
+    /// "Replace it" or "Save under another name..." in [`Dialog::ChangedOnDisk`].
+    ChangedOnDisk {
+        path: std::path::PathBuf,
+        replace: bool,
+        then: Option<Action>,
+    },
+    /// "Replace" before an export writes ([`exports`]).
+    WriteExport(std::sync::Arc<exports::ReadyExport>),
+    /// "Replace" before an export of images starts, into this folder.
+    WriteImages(Box<exports::Flow>, std::path::PathBuf),
     /// "Ok" in the trial selector.
     TrialsChosen {
         path: std::path::PathBuf,
@@ -320,8 +358,12 @@ pub enum DialogResult {
         iterations: usize,
         initial: f64,
     },
-    /// "Undistort" in `UndistortSequenceDialog`: the queue (C64).
-    UndistortSequence(Vec<xma_engine::undistort_sequence::UndistortItem>),
+    /// "Undistort" in `UndistortSequenceDialog`: the queue (C64); `replace` once "Replace"
+    /// was answered for the files it replaces.
+    UndistortSequence {
+        items: Vec<xma_engine::undistort_sequence::UndistortItem>,
+        replace: bool,
+    },
     /// "Denoise Images" and `DenoiseDialog` ([`images`]).
     Images(images::ImagesAnswer),
     /// OK in `BlenderSceneDialog`: what to export (the folder is asked next).
@@ -334,13 +376,14 @@ pub fn save_changes_text(name: &str) -> String {
     format!("The dataset {name} has unsaved changes.\nSave changes?")
 }
 
-/// The text of the recovery offer.
+/// The same for a dataset opened from a recovery copy: "Don't Save" removes work that may be
+/// nowhere else (ledger U188).
 #[must_use]
-pub fn recover_text(project: &std::path::Path, recovery: &std::path::Path) -> String {
+pub fn save_recovered_text(name: &str) -> String {
     format!(
-        "A recovery copy of {} was saved after the dataset itself:\n{}\n\nOpen the recovered version? Its changes are not in the dataset file until you save it.",
-        project.display(),
-        recovery.display()
+        "The dataset {name} was opened from a recovery copy, and the recovered work is not in a \
+         dataset file.\nSave changes? \"Don't Save\" removes that copy, and the recovered work \
+         with it."
     )
 }
 
@@ -350,6 +393,10 @@ pub struct Dialogs {
     queue: VecDeque<Dialog>,
     /// Edited value of the integer prompt on screen.
     int_value: Option<i32>,
+    /// The recovery copies [`Dialog::Recover`] offers.
+    offer: recover::Offer,
+    /// [`Dialog::SaveChanges`] is about recovered work ([`save_recovered_text`]).
+    recovered: bool,
     /// A message box over the dialog on screen (About's licence and graphics information).
     child: Option<Dialog>,
     /// The windows that stay open (Help, Welcome, Project Metadata, Project Overview).
@@ -376,6 +423,31 @@ impl Dialogs {
             return;
         }
         self.queue.push_back(d);
+    }
+
+    /// "Save changes?" before `then` for the open document, `name`; `recovered` when it was
+    /// opened from a recovery copy and not saved since.
+    pub fn ask_save_changes(&mut self, name: String, then: Action, recovered: bool) {
+        self.recovered = recovered;
+        self.open(Dialog::SaveChanges { name, then });
+    }
+
+    /// Offers the recovery copies found for `project` (empty: datasets never saved), the
+    /// newest first; `saved` is when the project's file was written.
+    pub fn offer_recovery(
+        &mut self,
+        project: std::path::PathBuf,
+        saved: Option<std::time::SystemTime>,
+        copies: Vec<crate::saving::RecoveryCopy>,
+    ) {
+        let Some(newest) = copies.first() else {
+            return;
+        };
+        let recovery = newest.path.clone();
+        // One offer at a time: the list is kept for the dialog on screen.
+        self.queue.retain(|d| !matches!(d, Dialog::Recover { .. }));
+        self.offer = recover::Offer::new(saved, copies);
+        self.open(Dialog::Recover { project, recovery });
     }
 
     /// Number of queued dialogs.
@@ -601,10 +673,14 @@ impl Dialogs {
             Dialog::SaveChanges { then, .. } => {
                 Some(DialogResult::SaveChanges(SaveChoice::Save, then))
             }
-            Dialog::Recover { project, recovery } => Some(DialogResult::Recover {
-                project,
-                recovery,
-                recovered: true,
+            Dialog::Recover { project, recovery } => {
+                Some(self.offer.answer(&project, &recovery, true))
+            }
+            Dialog::Replace { then, .. } => Some(*then),
+            Dialog::ChangedOnDisk { path, then } => Some(DialogResult::ChangedOnDisk {
+                path,
+                replace: true,
+                then,
             }),
             Dialog::TrialSelector { path, selected, .. } => Some(DialogResult::TrialsChosen {
                 path,
@@ -747,6 +823,8 @@ impl Dialogs {
             Dialog::GetInt { title, .. } => title.clone(),
             Dialog::MissingVideo(_) | Dialog::Recover { .. } => crate::APP_NAME.to_owned(),
             Dialog::SaveChanges { .. } => "Save changes?".to_owned(),
+            Dialog::Replace { .. } => replace::REPLACE_TITLE.to_owned(),
+            Dialog::ChangedOnDisk { .. } => replace::CHANGED_TITLE.to_owned(),
             Dialog::TrialSelector { .. } => "Select the Trials to save".to_owned(),
             Dialog::Message { title, .. } => title.clone(),
             Dialog::About
@@ -769,6 +847,7 @@ impl Dialogs {
             Dialog::Ask(a) => a.title.clone(),
         };
         let mut toggled: Option<usize> = None;
+        let mut chosen: Option<std::path::PathBuf> = None;
         let modal = form::modal(ctx, egui::Id::unique("xma_modal"), |ui| {
             ui.set_min_width(360.0);
             ui.label(egui::RichText::new(title).strong());
@@ -842,7 +921,12 @@ impl Dialogs {
                     missing_video_body(ui, m, env.files, &mut result, &mut close);
                 }
                 Dialog::SaveChanges { name, then } => {
-                    form::message_row(ui, icons, Icon::Alert, &save_changes_text(name));
+                    let text = if self.recovered {
+                        save_recovered_text(name)
+                    } else {
+                        save_changes_text(name)
+                    };
+                    form::message_row(ui, icons, Icon::Alert, &text);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Cancel").clicked() {
                             close = true;
@@ -860,23 +944,35 @@ impl Dialogs {
                     });
                 }
                 Dialog::Recover { project, recovery } => {
-                    form::message_row(ui, icons, Icon::Alert, &recover_text(project, recovery));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Cancel").clicked() {
-                            close = true;
+                    match self.offer.ui(ui, icons, project, recovery) {
+                        Some(recover::Pressed::Cancel) => close = true,
+                        Some(recover::Pressed::Open { recovered }) => {
+                            result = Some(self.offer.answer(project, recovery, recovered));
                         }
-                        let answer = |recovered| DialogResult::Recover {
-                            project: project.clone(),
-                            recovery: recovery.clone(),
-                            recovered,
-                        };
-                        if ui.button("Open saved version").clicked() {
-                            result = Some(answer(false));
+                        Some(recover::Pressed::Choose(p)) => chosen = Some(p),
+                        None => {}
+                    }
+                }
+                Dialog::Replace { message, then } => {
+                    form::message_row(ui, icons, Icon::Alert, message);
+                    match form::reject_accept(ui, "Replace", "Cancel") {
+                        Some(true) => result = Some((**then).clone()),
+                        Some(false) => close = true,
+                        None => {}
+                    }
+                }
+                Dialog::ChangedOnDisk { path, then } => {
+                    match replace::changed_ui(ui, icons, path) {
+                        Some(Some(replace)) => {
+                            result = Some(DialogResult::ChangedOnDisk {
+                                path: path.clone(),
+                                replace,
+                                then: then.clone(),
+                            });
                         }
-                        if ui.button("Open recovered version").clicked() {
-                            result = Some(answer(true));
-                        }
-                    });
+                        Some(None) => close = true,
+                        None => {}
+                    }
                 }
                 Dialog::TrialSelector {
                     path,
@@ -919,6 +1015,10 @@ impl Dialogs {
             && !selected.remove(&i)
         {
             selected.insert(i);
+        }
+        if let (Some(p), Some(Dialog::Recover { recovery, .. })) = (chosen, self.queue.front_mut())
+        {
+            *recovery = p;
         }
         // Escape is Qt's reject(); a click outside does nothing, as with a Qt modal dialog.
         if modal.escaped() {
@@ -1114,9 +1214,12 @@ pub(crate) fn last_dir(settings: &UiSettings) -> Option<std::path::PathBuf> {
 
 /// A message box's text and its OK button.
 fn message_body(ui: &mut egui::Ui, text: &str, close: &mut bool) {
+    // At its full height from the first frame: the button under it does not move.
+    let height = form::message_height(ui);
     egui::ScrollArea::vertical()
         .id_salt("xma_message_text")
-        .max_height(600.0)
+        .min_scrolled_height(height)
+        .max_height(height)
         .show(ui, |ui| {
             ui.add(egui::Label::new(text).wrap());
         });

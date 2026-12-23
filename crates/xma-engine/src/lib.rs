@@ -58,7 +58,9 @@ pub use markers::{FrameCamera, FrameContext, MarkerFramePatch};
 pub use rigid_bodies::{BodyFrameState, FrameStates, PoseContext};
 pub use save::{SaveError, SaveOptions, SaveReport, SaveTime};
 pub use session::{ReferenceClick, Session, WizardSettings, Workspace};
-pub use tracking::images::{adjust_path_to_os, resolve_stored_path, still_bytes};
+pub use tracking::images::{
+    adjust_path_to_os, find_file_recursive, resolve_stored_path, still_bytes, stored_file_name,
+};
 
 /// The marker-to-marker standard deviations shared by the precision report and the Project
 /// Overview dialog (ledger A58), from `xma_io::export::precision`.

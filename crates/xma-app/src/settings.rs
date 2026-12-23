@@ -136,6 +136,11 @@ pub struct UiSettings {
     pub visual_filter_blur_wt: f32,
     #[serde(rename = "VisualFilter_gamma")]
     pub visual_filter_gamma: f32,
+    /// How much of the visual filter the views show, in percent: 0 (the images as recorded)
+    /// to 100 (the filter as set). Not a XMALab 3 setting (parity ledger U191); a larger
+    /// value is taken as 100 ([`UiSettings::visual_filter_percent`]).
+    #[serde(rename = "VisualFilterStrength")]
+    pub visual_filter_strength: u32,
 
     // -- Import and export dialogs (the radio buttons they remember) ----------------------
     #[serde(flatten)]
@@ -227,6 +232,7 @@ impl Default for UiSettings {
             visual_filter_img_wt: 3.6,
             visual_filter_blur_wt: -2.9,
             visual_filter_gamma: 0.4,
+            visual_filter_strength: 100,
             import_export: ImportExportSettings::default(),
             trial_draw_hide_all: false,
             trial_draw_markers: true,
@@ -537,6 +543,18 @@ impl UiSettings {
             let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
             self.last_directory_used = dir.to_string_lossy().into_owned();
         }
+    }
+
+    /// The strength of the visual filter in the views, in percent, at most 100.
+    #[must_use]
+    pub fn visual_filter_percent(&self) -> u32 {
+        self.visual_filter_strength.min(100)
+    }
+
+    /// The same strength as `VisualFilter::strength` takes it, 0 to 1.
+    #[must_use]
+    pub fn visual_filter_fraction(&self) -> f32 {
+        self.visual_filter_percent() as f32 / 100.0
     }
 
     /// Reads the settings file. A missing file gives the defaults; an unreadable one gives

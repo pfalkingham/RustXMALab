@@ -253,9 +253,8 @@ impl XmaApp {
     /// for the old files are forgotten; Marker tracking at the trial's frame
     /// (`WorkspaceNavigationFrame`, `TRIALDIALOGCHANGE`).
     fn trial_data_changed(&mut self, trial: usize) {
-        if let Some(name) = self.facts.trial_names.get(trial) {
-            let name = name.clone();
-            self.session.video_stash.retain(|(n, _), _| *n != name);
+        if let Some(key) = self.session.trial_keys.get(trial) {
+            self.session.video_stash.retain(|(k, _), _| k != key);
         }
         self.trial_files_replaced(trial);
     }

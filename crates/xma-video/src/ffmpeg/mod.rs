@@ -17,14 +17,19 @@
 //!   target, filling the window again.
 //! - **Jumps.** Anything else restarts the stream at the target with the
 //!   keyframe-anchored seek: input `-ss` just before the last keyframe at or
-//!   before the target, output `-ss` just before the target. It is exact on
-//!   open-GOP HEVC, where a plain input seek returns the wrong frame.
+//!   before the target, then a `trim` filter at the target's timestamp. It is
+//!   exact on open-GOP HEVC, where a plain input seek returns the wrong frame.
+//! - **Which frame a picture is.** Its timestamp says so, looked up in the index
+//!   (`pictures`), not its place in the pipe: ffmpeg leaves out a frame it cannot
+//!   decode (ledger V38). Where the container states decoding times only (AVI and MPEG
+//!   program streams with B-frames), the pictures near a loss whose number cannot be
+//!   told are unreadable; none is given under a number that is in doubt.
 //! - **Grey.** Frames are reduced to the 8-bit grey the C++ program holds; see
 //!   [`GreyConversion`]. Colour uses [`FfmpegOptions::grey_weights`]: correct by
 //!   default, the C++'s swapped weights (ledger V2) in XMALab 3 mode.
 //! - **Unreadable frames.** A frame the container counts but that does not decode
-//!   (the pig videos declare 146 frames and decode 145, ledger V7): `read_frame`
-//!   returns an error, so the viewer shows no image. The C++ shows frame 0 there
+//!   (the pig videos declare 146 frames and decode 145, ledger V7; a damaged packet
+//!   in the middle): `read_frame` returns an error, so the viewer shows no image. The C++ shows frame 0 there
 //!   (`AviVideo::setActiveFrame` reopens the file, which reads frame 0; measured on an
 //!   AVI, dataset `video_avi_raw`).
 //!
@@ -32,6 +37,7 @@
 //! source is dropped. A process that fails reports its stderr in the error.
 
 mod grey;
+mod pictures;
 mod probe;
 mod tools;
 
@@ -39,15 +45,17 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, channel, sync_channel};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 pub use grey::{GreyConversion, luma_table};
 pub use probe::FrameIndex;
 pub use tools::{FFMPEG_ENV, FFPROBE_ENV, FfmpegTools};
 
 use grey::Post;
-use tools::Running;
+use pictures::{LogLine, Numbering, Picture, Place, Timestamps, parse_line};
+use tools::{Running, lost_file};
 
 use crate::{Frame, FrameSource, GreyWeights, SourceInfo, SourceKind, VideoError};
 
@@ -98,14 +106,35 @@ pub struct FfmpegStats {
 /// frames).
 const READ_ON_GAP: usize = 8;
 
+/// How much earlier than told ffmpeg looks for a keyframe, in seconds, in a container that is
+/// searched by decoding times and whose frames are reordered (`dts_heuristic` in its
+/// `ffmpeg_demux.c`: three frames at 23 per second).
+const SEEK_BACK: f64 = 3.0 / 23.0;
+
+/// The most B-frames in a row that x264 and ffmpeg's MPEG encoders write.
+const MOST_B_FRAMES: usize = 16;
+
+/// How long the reader waits for the log line of a picture it has. The line is written before
+/// the picture, so this only ends the wait if a version of ffmpeg writes none.
+const LOG_WAIT: Duration = Duration::from_secs(10);
+
+/// Why a frame near damage is not shown although ffmpeg may have decoded it.
+const NOT_TOLD: &str = "the video is damaged here: a frame is missing, and which of the pictures \
+                        around it is which frame cannot be told";
+/// As [`NOT_TOLD`], when the keyframe ffmpeg started at is damaged.
+const NO_KEYFRAME: &str = "the keyframe this frame depends on is damaged";
+
 /// A video decoded by the `ffmpeg` executable.
 pub struct FfmpegSource {
     path: PathBuf,
     tools: FfmpegTools,
     options: FfmpegOptions,
     index: FrameIndex,
+    times: Timestamps,
     info: SourceInfo,
-    out_args: Vec<OsString>,
+    /// The filter and pixel format of what ffmpeg writes, and the work left to do here.
+    filter: &'static str,
+    pix_fmt: &'static str,
     post: Post,
     stream: Option<Stream>,
     window: HashMap<usize, Frame>,
@@ -144,7 +173,7 @@ impl FfmpegSource {
 
     /// A source over an index made earlier (for example one cached on disk).
     pub fn from_index(index: FrameIndex, tools: &FfmpegTools, options: &FfmpegOptions) -> Self {
-        let (out_args, post) = grey::plan(&index, options.grey, options.grey_weights);
+        let (filter, pix_fmt, post) = grey::plan(&index, options.grey, options.grey_weights);
         let fps = index.opencv_fps();
         let info = SourceInfo {
             kind: SourceKind::Ffmpeg,
@@ -164,9 +193,11 @@ impl FfmpegSource {
             path: index.path.clone(),
             tools: tools.clone(),
             options,
+            times: Timestamps::of(&index),
             index,
             info,
-            out_args,
+            filter,
+            pix_fmt,
             post,
             stream: None,
             window: HashMap::new(),
@@ -189,32 +220,41 @@ impl FfmpegSource {
     /// The `ffmpeg` arguments that decode from frame `start` onwards.
     ///
     /// Ported from spike 4, `spikes/ffmpeg-scrub/src/source.rs`, `Ff::args`
-    /// with `Seek::Key`.
+    /// with `Seek::Key`; the frames before `start` are dropped by a `trim` filter at the
+    /// timestamp of `start`, which unlike an output `-ss` in seconds is exact in a coarse
+    /// time base (an AVI's is one frame).
     pub fn decode_args(&self, start: usize) -> Vec<OsString> {
+        self.args_from(self.key_for(start), start)
+    }
+
+    fn args_from(&self, key: usize, start: usize) -> Vec<OsString> {
         let idx = &self.index;
-        let mut a: Vec<OsString> = ["-hide_banner", "-nostdin", "-loglevel", "error"]
-            .iter()
-            .map(OsString::from)
-            .collect();
+        // Errors, and `showinfo`'s line of each picture. `-copyts`: with the timestamps of
+        // the file, those of the index.
+        let mut a: Vec<OsString> = [
+            "-hide_banner",
+            "-nostdin",
+            "-nostats",
+            "-loglevel",
+            "repeat+level+info",
+            "-copyts",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
         if let Some(t) = self.options.threads {
             a.push("-threads".into());
             a.push(t.to_string().into());
         }
-        let t = |v: f64| OsString::from(format!("{v:.6}"));
-        let k = idx.keyframe_at_or_before(start);
-        let tk = idx.seek_mid(k);
-        if let Some(x) = tk {
+        if idx.strict {
+            a.extend(probe::STRICT.map(OsString::from));
+        }
+        if let Some(x) = idx.seek_mid(key) {
             a.push("-ss".into());
-            a.push(t(x));
+            a.push(format!("{x:.6}").into());
         }
         a.push("-i".into());
         a.push(self.path.as_os_str().to_owned());
-        if start != k
-            && let Some(tn) = idx.seek_mid(start)
-        {
-            a.push("-ss".into());
-            a.push(t(tn - tk.unwrap_or(0.0)));
-        }
         for s in [
             "-map",
             "0:v:0",
@@ -223,31 +263,115 @@ impl FfmpegSource {
             "-dn",
             "-fps_mode",
             "passthrough",
+            "-vf",
         ] {
             a.push(s.into());
         }
-        a.extend(self.out_args.iter().cloned());
-        for s in ["-f", "rawvideo", "pipe:1"] {
+        const LOG: &str = "showinfo=checksum=0,";
+        let trim = self
+            .trim_for(start)
+            .map_or_else(String::new, |t| format!("trim=start_pts={t},"));
+        // Pictures are numbered from those before as well where a timestamp alone does not say.
+        let mut filter = OsString::from(if self.times.packets.is_some() {
+            format!("{LOG}{trim}")
+        } else {
+            format!("{trim}{LOG}")
+        });
+        filter.push(self.filter);
+        a.push(filter);
+        for s in ["-pix_fmt", self.pix_fmt, "-f", "rawvideo", "pipe:1"] {
             a.push(s.into());
         }
         a
     }
 
-    fn start_stream(&mut self, start: usize) -> Result<(), VideoError> {
+    /// The keyframe from which frame `start` is decoded.
+    fn key_for(&self, start: usize) -> usize {
+        let before = |k: usize| self.index.keyframe_at_or_before(k.saturating_sub(1));
+        let mut k = self.index.keyframe_at_or_before(start);
+        if !self.times.exact {
+            // The index is not in the order shown: frames shown before a keyframe can follow
+            // it, and need the one before.
+            let last = before(k);
+            k = last;
+            if self.times.packets.is_some() {
+                while k > 0 && !self.certain_by(k, last, start) {
+                    k = before(k);
+                }
+            }
+        }
+        // Where frames are held back ffmpeg looks for a keyframe that much earlier than told.
+        // Before the start of the file it finds none, and reads on from anywhere.
+        if self.index.held_back != Some(0)
+            && !self.times.exact
+            && self.index.seek_mid(k).is_some_and(|t| t < SEEK_BACK)
+        {
+            k = 0;
+        }
+        // ffmpeg looks for a keyframe a little earlier than told, and reads nothing if the file
+        // has none there (its first is missing).
+        if !self.index.starts_with_key && before(k) == 0 {
+            k = 0;
+        }
+        k
+    }
+
+    /// With [`Timestamps::packets`]: the pictures of a stream from keyframe `k` have certain
+    /// numbers when it comes to frame `start`; `last` is the keyframe before the last one at or
+    /// before `start`.
+    ///
+    /// The first picture is that of `k`. It comes later than `held` packets after `k` when
+    /// frames shown before it follow it in the file (up to `ahead`; they need the keyframe
+    /// before and are left out), which looks like a loss, so that the pictures after it are in
+    /// doubt ([`Numbering`]). The doubt ends in one of two ways.
+    fn certain_by(&self, k: usize, last: usize, start: usize) -> bool {
+        let held = self.times.held.unwrap_or(0);
+        let next = (k + 1..self.index.len())
+            .find(|&i| self.index.key[i])
+            .unwrap_or(self.index.len());
+        let most = if held > 0 { MOST_B_FRAMES } else { 0 };
+        let ahead = (next - k - 1).min(most);
+        // At a keyframe that lies in the file after the packet the first picture came with; it is
+        // shown before the keyframe that follows it, so in time if it is `last`.
+        k + held + ahead <= last
+            // After `held` + 1 pictures that are no B-frames, each with B-frames before it.
+            || k + ahead + (held + 1) * (ahead + 1) <= start
+    }
+
+    /// The timestamp before which ffmpeg leaves out the pictures of a stream meant to reach
+    /// frame `start`.
+    fn trim_for(&self, start: usize) -> Option<i64> {
+        (start > 0).then(|| self.times.start(start).1).flatten()
+    }
+
+    /// Starts decoding at frame `n`, or a little before it.
+    fn start_stream(&mut self, n: usize) -> Result<(), VideoError> {
+        self.start_stream_at(self.key_for(n), n)
+    }
+
+    fn start_stream_at(&mut self, key: usize, n: usize) -> Result<(), VideoError> {
+        if n > 0 && !self.times.exact && self.times.shift.get().is_none() {
+            // How the timestamps of the pictures relate to the index is seen at the first.
+            self.start_stream(0)?;
+            if let Some(s) = &mut self.stream {
+                let _ = s.next_frame();
+            }
+        }
         // Stop the old process before starting the next one.
         self.stream = None;
-        let args = self.decode_args(start);
-        let running = Running::spawn(&self.tools.ffmpeg, &args)?;
-        self.stats.spawns += 1;
+        let (start, _) = self.times.start(n);
+        let args = self.args_from(key, n);
+        let trim = self.times.packets.as_ref().and(self.trim_for(n));
         self.stream = Some(Stream::start(
-            running,
-            start,
-            self.index.len(),
-            (self.info.width, self.info.height),
+            &self.tools.ffmpeg,
+            &args,
+            Numbering::new(self.times.clone(), key, start),
+            (key, start, trim),
+            &self.index,
             self.post.clone(),
             self.options.prefetch,
-            &self.path,
-        ));
+        )?);
+        self.stats.spawns += 1;
         Ok(())
     }
 
@@ -286,10 +410,13 @@ impl FfmpegSource {
                     self.stats.skipped_frames += 1;
                     self.remember(at, frame);
                 }
-                Err(e) => {
+                Err(e) if stream.ended => {
                     self.stream = None;
                     return Err(e);
                 }
+                // This frame alone is unreadable.
+                Err(e) if at == n => return Err(e),
+                Err(_) => {}
             }
         }
     }
@@ -301,6 +428,36 @@ impl FfmpegSource {
             }
             _ => false,
         }
+    }
+
+    /// [`FfmpegSource::read_on`]; a frame the stream does not give is tried once more by a
+    /// jump, unless that would do the same again.
+    fn read_on_or_jump(&mut self, n: usize) -> Result<Frame, VideoError> {
+        let key = self.key_for(n);
+        let same = self.stream.as_ref().is_some_and(|s| {
+            // Pictures are numbered from the keyframe on, or from the frame started for.
+            if self.times.packets.is_some() {
+                s.from == key
+            } else {
+                s.start == n
+            }
+        });
+        let mut read = self.read_on(n);
+        // Where timestamps identify the pictures, a frame left out is lost.
+        if matches!(read, Err(VideoError::Decode { .. }))
+            && (self.stream.is_none() || !self.times.exact)
+            && !same
+        {
+            self.start_stream(n)?;
+            read = self.read_on(n);
+        }
+        if key > 0
+            && matches!(&read, Err(VideoError::Decode { reason, .. }) if reason == NO_KEYFRAME)
+        {
+            self.start_stream_at(self.index.keyframe_at_or_before(key - 1), n)?;
+            read = self.read_on(n);
+        }
+        read
     }
 }
 
@@ -324,7 +481,7 @@ impl FrameSource for FfmpegSource {
         }
         if self.can_read_on(n) {
             self.stats.stream_reads += 1;
-            return self.read_on(n);
+            return self.read_on_or_jump(n);
         }
         // A backward step: decode the window that ends at the target, so the
         // next steps back are in memory and the stream continues forwards.
@@ -335,8 +492,17 @@ impl FrameSource for FfmpegSource {
             n
         };
         self.start_stream(start)?;
-        self.read_on(n)
+        self.read_on_or_jump(n)
     }
+}
+
+/// What the reader thread hands over.
+enum Item {
+    /// A picture, the frame it is, and why pictures before it were left out, if any were.
+    Picture(usize, Vec<u8>, Option<&'static str>),
+    /// The stream ended or failed; `None` for the file: it is there and can be read, so the
+    /// reason lies in what it holds.
+    End(String, Option<VideoError>),
 }
 
 /// One running `ffmpeg` decoding forwards, with a reader thread that converts
@@ -344,9 +510,14 @@ impl FrameSource for FfmpegSource {
 ///
 /// Ported from spike 4, `spikes/ffmpeg-scrub/src/source.rs`, `Persistent`.
 struct Stream {
-    rx: Option<Receiver<Result<Vec<u8>, String>>>,
+    rx: Option<Receiver<Item>>,
+    /// The keyframe it was started at, and the first frame it was started for.
+    from: usize,
+    start: usize,
     /// The frame the next read returns.
     next: usize,
+    /// A picture that came where a frame before it was expected.
+    held: Option<(usize, Vec<u8>, Option<&'static str>)>,
     /// Set once the stream has failed or ended.
     ended: bool,
     width: u32,
@@ -359,16 +530,42 @@ struct Stream {
 }
 
 impl Stream {
+    /// `start`: the keyframe ffmpeg starts at, the first frame to be handed over, and the
+    /// timestamp before which ffmpeg leaves out the pictures it logs.
     fn start(
-        mut running: Running,
-        start: usize,
-        indexed: usize,
-        (width, height): (u32, u32),
+        ffmpeg: &Path,
+        args: &[OsString],
+        mut numbering: Numbering,
+        (from, start, trim): (usize, usize, Option<i64>),
+        index: &FrameIndex,
         post: Post,
         prefetch: usize,
-        path: &Path,
-    ) -> Stream {
+    ) -> Result<Stream, VideoError> {
+        // Each picture, whether ffmpeg has reported an error so far, and whether the timestamps
+        // are in the index's time base.
+        let (log, pictures) = channel();
+        let (mut errors, mut comparable) = (false, true);
+        let (num, den) = index.time_base;
+        let mut running = Running::spawn(ffmpeg, args, move |line| match parse_line(line) {
+            LogLine::Picture(picture, other) => {
+                errors |= other.is_some();
+                let _ = log.send((picture, errors, comparable));
+                other
+            }
+            LogLine::TimeBase(n, d) => {
+                comparable = i128::from(n) * i128::from(den) == i128::from(num) * i128::from(d);
+                None
+            }
+            LogLine::Error(text) => {
+                errors = true;
+                Some(text)
+            }
+            LogLine::Other => None,
+        })?;
+        let (width, height) = (index.width, index.height);
         let pixels = width as usize * height as usize;
+        let indexed = index.len();
+        let path = index.path.clone();
         let mut out = running.child.stdout.take().expect("piped stdout");
         let process = std::sync::Arc::new(std::sync::Mutex::new(running));
         let (tx, rx) = sync_channel(prefetch);
@@ -378,53 +575,108 @@ impl Stream {
             .spawn(move || {
                 let in_bytes = pixels * post.bytes_per_pixel();
                 let mut buf = vec![0u8; in_bytes];
+                // The frame after the last picture.
                 let mut at = start;
-                loop {
-                    let got = read_full(&mut out, &mut buf);
-                    let msg = match got {
-                        Ok(true) => {
-                            let mut frame = Vec::with_capacity(pixels);
-                            post.apply(&buf, &mut frame);
-                            Ok(frame)
+                let mut logged = true;
+                // Pictures kept back, and why some were left out since the last one.
+                let mut kept = VecDeque::new();
+                let mut left = None;
+                let what = loop {
+                    match read_full(&mut out, &mut buf) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            break format!(
+                                "ffmpeg stopped before frame {at} (the index lists {indexed} \
+                                 frames)"
+                            );
                         }
-                        Ok(false) | Err(_) => {
-                            drop(out);
-                            let detail = reader_process
-                                .lock()
-                                .map(|mut p| p.finish())
-                                .unwrap_or_default();
-                            let what = match got {
-                                Ok(false) => format!(
-                                    "ffmpeg stopped before frame {at} (the index lists {indexed} \
-                                     frames); exit {detail}"
-                                ),
-                                _ => {
-                                    format!("reading frame {at} from ffmpeg failed; exit {detail}")
-                                }
-                            };
-                            let _ = tx.send(Err(what));
+                        Err(_) => break format!("reading frame {at} from ffmpeg failed"),
+                    }
+                    let (place, errors) = loop {
+                        let line = logged
+                            .then(|| pictures.recv_timeout(LOG_WAIT).ok())
+                            .flatten();
+                        logged = line.is_some();
+                        let (mut picture, errors, comparable) =
+                            line.unwrap_or((Picture::default(), false, true));
+                        let left_out =
+                            logged && trim.is_some_and(|from| picture.pts.is_none_or(|t| t < from));
+                        picture.pts = picture.pts.filter(|_| comparable);
+                        let place = numbering.place(picture, errors);
+                        if !left_out {
+                            break (place, errors);
+                        }
+                    };
+                    let n = match place {
+                        Place::Frame(n) => n,
+                        Place::Before => continue,
+                        Place::Doubt => {
+                            left.get_or_insert(NOT_TOLD);
+                            continue;
+                        }
+                        Place::NoKey => {
+                            left = Some(NO_KEYFRAME);
+                            continue;
+                        }
+                        Place::Unknown => {
+                            let what = format!(
+                                "the video is damaged, and the timestamps of the pictures from \
+                                 frame {at} on do not say which frames they are"
+                            );
+                            let _ = tx.send(Item::End(what, None));
                             return;
                         }
                     };
-                    if tx.send(msg).is_err() {
-                        return;
+                    let mut frame = Vec::with_capacity(pixels);
+                    post.apply(&buf, &mut frame);
+                    kept.push_back(Item::Picture(n, frame, left.take()));
+                    while kept.len() > numbering.keep_back(errors) {
+                        if let Some(item) = kept.pop_front()
+                            && tx.send(item).is_err()
+                        {
+                            return;
+                        }
                     }
-                    at += 1;
+                    at = n + 1;
+                };
+                if numbering.complete() {
+                    for item in kept.drain(..) {
+                        if tx.send(item).is_err() {
+                            return;
+                        }
+                    }
                 }
+                drop(out);
+                let detail = reader_process
+                    .lock()
+                    .map(|mut p| p.finish())
+                    .unwrap_or_default();
+                let lost = lost_file(&path, &detail);
+                let what = match left {
+                    Some(why) => why.to_string(),
+                    None if !kept.is_empty() => NOT_TOLD.to_string(),
+                    None => format!("{what}; exit {detail}"),
+                };
+                let _ = tx.send(Item::End(what, lost));
             })
             .expect("spawning a thread");
-        Stream {
+        Ok(Stream {
             rx: Some(rx),
+            from,
+            start,
             next: start,
+            held: None,
             ended: false,
             width,
             height,
-            path: path.to_path_buf(),
+            path: index.path.clone(),
             process,
             reader: Some(reader),
-        }
+        })
     }
 
+    /// Frame `next`, which is then the one after it. An error with `ended` unset is that
+    /// frame's alone.
     fn next_frame(&mut self) -> Result<Frame, VideoError> {
         let at = self.next;
         let err = |reason: String| VideoError::Decode {
@@ -432,22 +684,31 @@ impl Stream {
             frame: Some(at),
             reason,
         };
-        let got = match &self.rx {
-            Some(rx) => rx.recv(),
-            None => Err(std::sync::mpsc::RecvError),
-        };
-        match got {
-            Ok(Ok(data)) => {
-                self.next += 1;
-                Ok(Frame::gray8(self.width, self.height, data))
+        if self.held.is_none() {
+            let got = match &self.rx {
+                Some(rx) => rx.recv(),
+                None => Err(std::sync::mpsc::RecvError),
+            };
+            match got {
+                Ok(Item::Picture(n, data, left)) => self.held = Some((n, data, left)),
+                Ok(Item::End(reason, lost)) => {
+                    self.ended = true;
+                    return Err(lost.unwrap_or_else(|| err(reason)));
+                }
+                Err(_) => {
+                    self.ended = true;
+                    return Err(err("the ffmpeg reader stopped".to_string()));
+                }
             }
-            Ok(Err(reason)) => {
-                self.ended = true;
-                Err(err(reason))
-            }
-            Err(_) => {
-                self.ended = true;
-                Err(err("the ffmpeg reader stopped".to_string()))
+        }
+        self.next += 1;
+        match self.held.take_if(|(n, ..)| *n <= at) {
+            Some((_, data, _)) => Ok(Frame::gray8(self.width, self.height, data)),
+            None => {
+                let left = self.held.as_ref().and_then(|h| h.2);
+                Err(err(left
+                    .unwrap_or("ffmpeg could not decode this frame (damaged in the file)")
+                    .to_string()))
             }
         }
     }

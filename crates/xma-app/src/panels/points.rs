@@ -851,17 +851,10 @@ impl PointsPanel {
         let mut clicked: Option<(RowKey, ClickKind)> = None;
         let mut toggle: Option<usize> = None;
         let mut raised: Option<Action> = None;
-        // Every Points action has the same rule; the exports and the body dialog their own.
+        // The rows' settings buttons: every Points action has the same rule, the body dialog
+        // its own. The menu asks for each entry's own action.
         let points_on = enabled(cx, &Action::Points(PointsAction::CreateRigidBody));
         let body_on = enabled(cx, &Action::RigidBodySettings(0));
-        let export3d_on = enabled(cx, &Action::Export3DPoints);
-        let export_rb_on = enabled(cx, &Action::ExportRigidBodyTransformations);
-        let action_on = |a: &Action| match a {
-            Action::Points(_) => points_on,
-            Action::Export3DPoints => export3d_on,
-            Action::ExportRigidBodyTransformations => export_rb_on,
-            _ => false,
-        };
         // MarkerTreeWidget: drag enabled except in a trial linked to the Default trial.
         let drag_enabled = !is_copy && points_on;
         let mut row_rects: Vec<(Rect, RowKey)> = Vec::new();
@@ -1070,7 +1063,7 @@ impl PointsPanel {
                         resp.context_menu(|ui| {
                             for (e, a) in context_actions(r.item, is_default, is_copy) {
                                 if ui
-                                    .add_enabled(action_on(&a), egui::Button::new(e))
+                                    .add_enabled(enabled(cx, &a), egui::Button::new(e))
                                     .clicked()
                                 {
                                     raised = Some(a);

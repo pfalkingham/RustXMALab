@@ -30,6 +30,7 @@ pub mod joint_tracking;
 pub mod levmar;
 pub mod linalg;
 pub mod multicam;
+pub mod pose_filter;
 pub mod pose_refine;
 pub mod remap;
 pub mod rigid;

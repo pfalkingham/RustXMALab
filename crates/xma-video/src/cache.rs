@@ -82,10 +82,18 @@
 //!   after its requests and its read-ahead, one frame at a time, so a request
 //!   still waits for at most the one read in progress. A fill read never makes
 //!   room: when the next frame would take the cache over its budget, the rest
-//!   of the list is dropped. Filled frames do not call the callback.
+//!   of the list is dropped. Filled frames do not call the callback. At an
+//!   input/output error the fill of that source pauses, 1 s at first and up to
+//!   30 s while the errors go on; the frame is tried again after the others, and
+//!   any frame read meanwhile ends the pause. An image file that is not there
+//!   while its folder is ([`VideoError::file_missing`]) is passed over instead,
+//!   and looked for again when its frame is asked for.
 //! - **Errors.** A failed read is cached for that frame and returned again
-//!   without retrying, until the source is removed. Frames at or beyond the
-//!   source's `readable_frames` fail at once without reaching the worker.
+//!   without retrying, until the source is removed. An input/output error
+//!   ([`VideoError::may_recover`]: a disk or a network share that went away) is
+//!   kept for [`RETRY_AFTER`] only, and not at all when nobody asked for the
+//!   frame: a request after that reads it again (ledger V40). Frames at or beyond
+//!   the source's `readable_frames` fail at once without reaching the worker.
 //! - **A reader that panics.** The panic is caught and the frame gets a read
 //!   error saying so. The reader may be left half-way through a read, so the
 //!   source is not read again: its worker ends and drops it, and every frame
@@ -96,8 +104,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use crate::{Frame, FrameSource, Pixels, SourceInfo, VideoError};
+use crate::{Frame, FrameSource, Pixels, SourceInfo, SourceKind, VideoError};
 
 /// Identifies a source registered with a [`FrameCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -107,7 +116,8 @@ pub struct SourceId(pub u64);
 #[derive(Debug, Clone)]
 pub enum CacheError {
     /// The source failed to read the frame. The error is cached and returned
-    /// for later requests of the same frame.
+    /// for later requests of the same frame (an input/output error for
+    /// [`RETRY_AFTER`]).
     Read(Arc<VideoError>),
     /// No source has this id, or it was removed (also while a `get` waited).
     NoSuchSource(SourceId),
@@ -195,6 +205,12 @@ const MAX_STEP: i64 = 8;
 /// Requests remembered per source for the direction of travel.
 const HISTORY: usize = 3;
 
+/// How long an input/output error of a frame is returned before a request reads the frame
+/// again.
+pub const RETRY_AFTER: Duration = Duration::from_secs(1);
+/// The first pause of a fill after an input/output error, and the longest.
+const FILL_PAUSE: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
+
 type Key = (SourceId, usize);
 
 /// Why a worker reads a frame.
@@ -214,6 +230,20 @@ struct Cached {
     tick: u64,
 }
 
+/// A read error kept for a frame.
+struct Kept {
+    error: Arc<VideoError>,
+    /// When the frame may be read again; `None`: never.
+    until: Option<Instant>,
+}
+
+impl Kept {
+    fn new(error: Arc<VideoError>) -> Kept {
+        let until = error.may_recover().then(|| Instant::now() + RETRY_AFTER);
+        Kept { error, until }
+    }
+}
+
 struct Slot {
     info: SourceInfo,
     frame_bytes: usize,
@@ -223,6 +253,8 @@ struct Slot {
     ahead: VecDeque<usize>,
     /// Frames to read in the background, in reading order ([`FrameCache::set_fill`]).
     fill: VecDeque<usize>,
+    /// The fill waits until then after an input/output error; and how long that pause is.
+    fill_pause: Option<(Instant, Duration)>,
     /// Frames asked for with `request` whose arrival calls the callback.
     notify: HashSet<usize>,
     in_flight: Option<usize>,
@@ -249,7 +281,7 @@ struct State {
     next_ticket: u64,
     frames: HashMap<Key, Cached>,
     lru: BTreeMap<u64, Key>,
-    errors: HashMap<Key, Arc<VideoError>>,
+    errors: HashMap<Key, Kept>,
     sources: HashMap<SourceId, Slot>,
     waiters: HashMap<Key, Vec<u64>>,
     delivered: HashMap<u64, FrameResult>,
@@ -311,11 +343,13 @@ impl State {
         }
         self.errors
             .get(&key)
-            .map(|e| Err(CacheError::Read(Arc::clone(e))))
+            .filter(|e| e.until.is_none_or(|t| Instant::now() < t))
+            .map(|e| Err(CacheError::Read(Arc::clone(&e.error))))
     }
 
+    /// The frame is there, or can never be read.
     fn is_done(&self, key: Key) -> bool {
-        self.frames.contains_key(&key) || self.errors.contains_key(&key)
+        self.frames.contains_key(&key) || self.errors.get(&key).is_some_and(|e| e.until.is_none())
     }
 
     fn evict_to(&mut self, limit: usize) {
@@ -382,7 +416,7 @@ impl State {
         }
         let planned: Vec<usize> = planned
             .into_iter()
-            .filter(|&f| !self.frames.contains_key(&(id, f)) && !self.errors.contains_key(&(id, f)))
+            .filter(|&f| self.cached((id, f)).is_none())
             .collect();
         if let Some(slot) = self.sources.get_mut(&id) {
             slot.ahead.extend(planned);
@@ -413,6 +447,9 @@ impl State {
             } else if let Some(n) = slot.ahead.pop_front() {
                 (n, Job::Ahead)
             } else {
+                if slot.fill_pause.is_some_and(|(t, _)| Instant::now() < t) {
+                    return None;
+                }
                 let n = slot.fill.pop_front()?;
                 // A fill read never makes room: stop when the frame would not fit.
                 if slot.frame_bytes > room {
@@ -424,6 +461,27 @@ impl State {
             if !self.is_done((id, n)) {
                 return Some((n, job));
             }
+        }
+    }
+
+    /// How long the worker of `id`, which has nothing to do now, waits at most: until a
+    /// paused fill goes on.
+    fn idle_time(&self, id: SourceId) -> Option<Duration> {
+        let slot = self.sources.get(&id).filter(|s| !s.fill.is_empty())?;
+        let (until, _) = slot.fill_pause?;
+        Some(until.saturating_duration_since(Instant::now()))
+    }
+
+    /// After an input/output error while filling: frame `n` goes to the end of the list and
+    /// the fill pauses, longer each time until a frame is read.
+    fn pause_fill(&mut self, id: SourceId, n: usize) {
+        if let Some(slot) = self.sources.get_mut(&id) {
+            let (first, longest) = FILL_PAUSE;
+            let pause = slot
+                .fill_pause
+                .map_or(first, |(_, last)| (last * 2).min(longest));
+            slot.fill_pause = Some((Instant::now() + pause, pause));
+            slot.fill.push_back(n);
         }
     }
 
@@ -458,7 +516,7 @@ impl State {
             if let Some(reason) = self.sources.get(&id).and_then(|s| s.panicked.clone()) {
                 // The reader panicked earlier: answer without reading.
                 let e = panic_error(id, n, &reason);
-                self.errors.insert((id, n), Arc::clone(&e));
+                self.errors.insert((id, n), Kept::new(Arc::clone(&e)));
                 return Some(Err(CacheError::Read(e)));
             }
         }
@@ -518,6 +576,7 @@ impl FrameCache {
                     demand: VecDeque::new(),
                     ahead: VecDeque::new(),
                     fill: VecDeque::new(),
+                    fill_pause: None,
                     notify: HashSet::new(),
                     in_flight: None,
                     history: VecDeque::new(),
@@ -541,6 +600,16 @@ impl FrameCache {
     /// The properties of a registered source.
     pub fn info(&self, id: SourceId) -> Option<SourceInfo> {
         self.shared.lock().sources.get(&id).map(|s| s.info.clone())
+    }
+
+    /// The bytes that frames `first` to `last` (both included) of a registered source take
+    /// in the cache, by the size and depth the source reports: only the frames it can read.
+    pub fn range_bytes(&self, id: SourceId, first: usize, last: usize) -> Option<u64> {
+        let st = self.shared.lock();
+        let slot = st.sources.get(&id)?;
+        let end = last.saturating_add(1).min(slot.info.readable_frames);
+        let frames = end.saturating_sub(first) as u64;
+        Some(frames.saturating_mul(slot.frame_bytes as u64))
     }
 
     /// Removes a source without waiting for a read in progress; see the module
@@ -713,7 +782,13 @@ fn worker(shared: Arc<Shared>, id: SourceId, mut source: Box<dyn FrameSource>) {
                     }
                     break job;
                 }
-                st = shared.work.wait(st).unwrap_or_else(|e| e.into_inner());
+                st = match st.idle_time(id) {
+                    None => shared.work.wait(st).unwrap_or_else(|e| e.into_inner()),
+                    Some(t) => {
+                        let r = shared.work.wait_timeout(st, t);
+                        r.unwrap_or_else(|e| e.into_inner()).0
+                    }
+                };
             }
         };
         // A reader that panics is caught here, or `in_flight` would stay set and every
@@ -728,6 +803,9 @@ fn worker(shared: Arc<Shared>, id: SourceId, mut source: Box<dyn FrameSource>) {
                     return;
                 }
             };
+        // One image of a sequence that is not there says nothing of the others.
+        let missing = source.info().kind == SourceKind::ImageSequence
+            && matches!(&result, Err(e) if e.file_missing());
         let key = (id, n);
         let notify = {
             let mut st = shared.lock();
@@ -740,15 +818,18 @@ fn worker(shared: Arc<Shared>, id: SourceId, mut source: Box<dyn FrameSource>) {
                 Job::Fill => st.stats.fill_decodes += 1,
                 Job::Demand => {}
             }
+            let asked = st.waiters.contains_key(&key)
+                || st.sources.get(&id).is_some_and(|s| s.notify.contains(&n));
             let out: FrameResult = match result {
                 Ok(frame) => {
                     let frame = Arc::new(frame);
+                    if let Some(slot) = st.sources.get_mut(&id) {
+                        slot.fill_pause = None;
+                    }
                     // A fill read never makes room. Sources read at the same time can each
                     // have found room for one frame: a filled frame that no longer fits is
                     // not kept, and the fill of its source ends, unless someone asked for it
                     // meanwhile.
-                    let asked = st.waiters.contains_key(&key)
-                        || st.sources.get(&id).is_some_and(|s| s.notify.contains(&n));
                     if job == Job::Fill
                         && !asked
                         && st.stats.bytes + frame_bytes(&frame) > st.budget
@@ -764,7 +845,12 @@ fn worker(shared: Arc<Shared>, id: SourceId, mut source: Box<dyn FrameSource>) {
                 Err(e) => {
                     let e = Arc::new(e);
                     st.stats.read_errors += 1;
-                    st.errors.insert(key, Arc::clone(&e));
+                    if job == Job::Fill && e.may_recover() && !missing {
+                        st.pause_fill(id, n);
+                    }
+                    if asked || !e.may_recover() {
+                        st.errors.insert(key, Kept::new(Arc::clone(&e)));
+                    }
                     Err(CacheError::Read(e))
                 }
             };
@@ -820,7 +906,7 @@ fn reader_panicked(shared: &Shared, id: SourceId, n: usize, payload: &(dyn std::
                 continue;
             }
             let e = panic_error(id, f, &reason);
-            st.errors.insert(key, Arc::clone(&e));
+            st.errors.insert(key, Kept::new(Arc::clone(&e)));
             st.deliver(key, &Err(CacheError::Read(e)));
         }
         notify

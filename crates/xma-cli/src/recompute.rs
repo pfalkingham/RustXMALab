@@ -130,6 +130,7 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
                     "note: {n} not written (neither in the model nor in the file read)"
                 ));
             }
+            crate::saved_whole(&report, doc.compat(), io)?;
         }
         Ok(())
     })

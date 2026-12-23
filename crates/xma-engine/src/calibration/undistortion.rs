@@ -287,12 +287,16 @@ pub(crate) fn compute_undistortion(doc: &mut Document) -> EditResult {
     Ok(outcome)
 }
 
-/// C11, the "yes" of the pending-changes question in the Undistortion workspace: each grid
-/// with pending changes is recomputed as C2 does it, without the recalibration that
-/// follows C2 (the question's handler does not call `updateWizard`).
+/// C11, the "yes" of the pending-changes question in the Undistortion workspace. In the
+/// default mode it is C2 ([`compute_undistortion`]): the grids with pending changes
+/// recomputed, then the cameras calibrated again and the trials flagged. XMALab 3 only
+/// recomputes the grids (the question's handler does not call `updateWizard`; ledger A230).
 ///
 /// Ported from ui/WizardUndistortionFrame.cpp, checkForPendingChanges.
-pub(crate) fn recompute_pending_grids(doc: &mut Document) -> Result<(), EditError> {
+pub(crate) fn recompute_pending_grids(doc: &mut Document) -> EditResult {
+    if !doc.compat().pending_grids_not_recalibrated {
+        return compute_undistortion(doc);
+    }
     check_pending_refits(doc)?;
     let n = doc.project().cameras.len();
     for c in 0..n {
@@ -305,7 +309,7 @@ pub(crate) fn recompute_pending_grids(doc: &mut Document) -> Result<(), EditErro
             PendingRecompute::Rematch => local_undistortion(doc, c, true)?,
         }
     }
-    Ok(())
+    Ok(EditOutcome::none())
 }
 
 /// C6, a click in "toggle outlier" mode. A camera without a grid, or a click with no grid

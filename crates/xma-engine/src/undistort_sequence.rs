@@ -15,7 +15,8 @@
 //!   zero-padded to four digits ([`output_path`]), where `<base>` is `QFileInfo(prefix)
 //!   .completeBaseName()` of the longest start of the first file name that every file name
 //!   contains ([`file_basename`]): for a video its file name without the last extension, for
-//!   a folder `img_0` for `img_0001.tif` .. `img_0100.tif`. Existing files are replaced.
+//!   a folder `img_0` for `img_0001.tif` .. `img_0100.tif`. Existing files are replaced; the
+//!   window asks first ([`UndistortJob::existing_files`], ledger U186), XMALab does not.
 //! - Each frame is the image as `core/Image.cpp` holds it (8 bits; a colour still or a frame
 //!   of `AviVideo` in colour, B, G, R; a `.cine` frame grey), remapped with the grid's lookup
 //!   table and then, when the camera has a lens model, with the lens maps
@@ -701,6 +702,49 @@ impl UndistortJob {
             lens,
             flip: c.flipped,
         })
+    }
+
+    /// The files [`UndistortJob::run`] writes that exist already, sorted: the window asks
+    /// before it replaces them (ledger U186). A video is opened, for its frame count, only
+    /// when there are such files.
+    #[must_use]
+    pub fn existing_files(&self) -> Vec<PathBuf> {
+        let mut found = std::collections::BTreeSet::new();
+        for item in &self.items {
+            let (files, name) = match &item.input {
+                UndistortInput::Folder(dir) => {
+                    let files = folder_images(dir, self.xmalab3);
+                    let names: Vec<String> = files
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    let name = file_basename(&names);
+                    (files, name)
+                }
+                UndistortInput::Video(f) => (vec![f.clone()], f.to_string_lossy().into_owned()),
+            };
+            let Ok(base) = self.safe_base(complete_base_name(&name)) else {
+                continue;
+            };
+            let path = |f| output_path(&item.output, &base, f);
+            let there = crate::export::existing_frames(&item.output, path);
+            if there.is_empty() {
+                continue;
+            }
+            let frames = match &item.input {
+                UndistortInput::Folder(_) => files.len(),
+                UndistortInput::Video(f) => {
+                    open_video(f, &self.video).map_or(0, |v| v.info().frame_count)
+                }
+            };
+            let paths = there.into_iter().filter(|f| *f < frames).map(path);
+            let paths: Vec<PathBuf> = paths.collect();
+            // An item that would replace its own input is refused (V25).
+            if replaced_inputs(&files, &paths).is_none() {
+                found.extend(paths);
+            }
+        }
+        found.into_iter().collect()
     }
 
     /// Undistorts every item in order, calling `progress` before each frame and after the

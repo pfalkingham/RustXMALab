@@ -205,6 +205,10 @@ pub struct StepReport {
     /// frame from a candidate fitted apart from a touching dot
     /// (`MultiTrackParams::split_touching`; module documentation of [`multi`], step 3).
     pub fitted_apart: usize,
+    /// Multi-camera tracking only (0 for the other kinds): the points written at the step's
+    /// frame by the marker's picture on a shape joined with something else
+    /// (`MultiTrackParams::joined_shapes`; module documentation of [`multi`], step 3).
+    pub joined_shapes: usize,
 }
 
 /// Why a run could not start.
@@ -400,6 +404,7 @@ impl Tracker {
             kept_older: 0,
             removed_older: 0,
             fitted_apart: 0,
+            joined_shapes: 0,
         }
     }
 
@@ -737,6 +742,7 @@ impl Tracker {
             kept_older: 0,
             removed_older: 0,
             fitted_apart: 0,
+            joined_shapes: 0,
         })
     }
 

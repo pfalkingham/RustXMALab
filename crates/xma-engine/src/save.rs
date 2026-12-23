@@ -108,6 +108,14 @@ impl SaveTime {
         t
     }
 
+    /// A file's time in the machine's local time zone ([`SaveTime::now`]).
+    #[must_use]
+    pub fn of(time: std::time::SystemTime) -> Self {
+        let zone = jiff::tz::TimeZone::system();
+        let time = jiff::Timestamp::try_from(time).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+        Self::from_zoned(&time.to_zoned(zone))
+    }
+
     /// Parses a fixed time given as `YYYY-MM-DDTHH:MM:SS` (the form the creation date is
     /// written in, a space also accepted for the `T`), for tests and the command line.
     /// Returns `None` for any other text, or outside the zip format's years.
@@ -196,6 +204,15 @@ impl fmt::Display for SaveError {
 
 impl std::error::Error for SaveError {}
 
+impl SaveError {
+    /// Whether the document cannot be saved as it is, whatever the file: two trials of one
+    /// name, for example, and not a full disk.
+    #[must_use]
+    pub fn is_refusal(&self) -> bool {
+        !matches!(self, Self::Write(WriteError::Io(_)))
+    }
+}
+
 impl From<WriteError> for SaveError {
     fn from(e: WriteError) -> Self {
         Self::Write(e)
@@ -216,7 +233,9 @@ pub struct SaveReport {
     pub not_written: Vec<String>,
     /// Files carried from the old archive that are not part of the project as saved.
     pub unused_extras: Vec<String>,
-    /// Files the C++ would leave out of the archive (see [`ProjectEntries::dropped`]).
+    /// What the project holds and the file does not, a line for each, for the user to see:
+    /// `<file>: <reason>`; empty for a save that lost nothing. In the XMALab 3 mode the names
+    /// of the files the C++ leaves out (see [`ProjectEntries::dropped`]).
     pub dropped: Vec<String>,
 }
 
@@ -358,8 +377,20 @@ impl Document {
                 extras.insert_borrowed(&a.name, &a.data);
             }
         }
+        let sources = &self.extras.trial_sources;
         for &t in trials {
             let trial = &self.project.trials[t];
+            if sources.len() == self.project.trials.len() {
+                let s = &sources[t];
+                if s.frames_unconfirmed {
+                    extras.frames_not_known(t);
+                }
+                if !s.recording_speed_from_file
+                    && (s.frames_unconfirmed || trial.recording_speed == 0.0)
+                {
+                    extras.speed_not_known(t);
+                }
+            }
             let files =
                 project_save_files(trial, self.compat()).map_err(|error| SaveError::Export {
                     trial: trial.name.clone(),

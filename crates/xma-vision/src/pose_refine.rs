@@ -29,6 +29,10 @@
 //!   and [`Options::XMALAB_POSE`]; the return value and `info` are ignored and `p` is used
 //!   whatever the stop reason. With fewer than 3 observations levmar refuses (`n < m`)
 //!   without touching `p`, so the result is the pose inverted twice (ledger A28).
+//! - The generated expressions divide by the rotation angle of the camera and of the body, so
+//!   a rotation of exactly zero (a camera at the world's origin, a body at its reference
+//!   orientation) gives NaN and no refinement; by default the limits are used for a
+//!   vanishing angle (ledger A231, `vanishes`).
 //!
 //! # Floating point
 //!
@@ -81,6 +85,9 @@ pub struct RefineCamera {
     /// The camera matrix's skew `(0, 1)` when the projection includes it (ledger A30
     /// fixed); 0 as in the C++, which ignores it.
     pub skew: f64,
+    /// Divide by a rotation angle of zero as the C++ does
+    /// ([`RigidCompat::refinement_divides_by_zero_angle`], ledger A231).
+    pub divides_by_zero_angle: bool,
 }
 
 impl RefineCamera {
@@ -106,7 +113,18 @@ impl RefineCamera {
             } else {
                 cam.model.intrinsics.camera_matrix[(0, 1)]
             },
+            divides_by_zero_angle: options.refinement_divides_by_zero_angle,
         }
+    }
+
+    /// Whether the limits for a vanishing angle replace the expressions in it, for a
+    /// rotation vector whose squared length is `square` (ledger A231 fixed).
+    ///
+    /// Below 1e-6 radians `sin(a)/a` = 1 and `(cos(a) - 1)/a^2` = -1/2 differ from the
+    /// expressions by less than those round: in the residual by `a^3/6`, below 1e-18, and in
+    /// the Jacobian, where the expressions lose `1e-16/a`, by `a^2/6`.
+    fn vanishes(&self, square: f64) -> bool {
+        !self.divides_by_zero_angle && square < 1e-12
     }
 }
 
@@ -285,6 +303,18 @@ pub fn projection_residual(
     let t19 = cos(t6);
     let t20 = t19 - 1.0;
     let t21 = 1.0 / t5;
+    // Ledger A231 fixed: t12 t13 and t17 t18 are sin(a)/a, t15 t16 and t20 t21 are
+    // (cos(a) - 1)/a^2, of the body's and of the camera's angle.
+    let (t12, t13, t15, t16) = if cam.vanishes(t10) {
+        (1.0, 1.0, -0.5, 1.0)
+    } else {
+        (t12, t13, t15, t16)
+    };
+    let (t17, t18, t20, t21) = if cam.vanishes(t5) {
+        (1.0, 1.0, -0.5, 1.0)
+    } else {
+        (t17, t18, t20, t21)
+    };
     let t22 = RxBody * t12 * t13;
     let t23 = RyBody * RzBody * t15 * t16;
     let t24 = RzBody * t12 * t13;
@@ -445,12 +475,34 @@ pub fn projection_jacobian(
     let t20 = t19 - 1.0;
     let t21 = 1.0 / t5;
     let t22 = t7 + t8;
+    // Ledger A231 fixed, for the body's angle a. The expressions use t11 t28 = sin(a)/a and
+    // t14 t15 = (cos(a) - 1)/a^2, and their derivatives over a: t13 t15 - t11 t12, whose
+    // limit is -1/3, and t11 t12 + 2 t14 t17, whose limit is -1/12. The parts of a
+    // difference grow without bound, so t11 t12 is taken out of both. (t26 to t28 follow.)
+    let body_vanishes = cam.vanishes(t9);
+    let (t11, t12, t13, t14, t15, t17) = if body_vanishes {
+        (1.0, 0.0, -1.0 / 3.0, -0.5, 1.0, 1.0 / 12.0)
+    } else {
+        (t11, t12, t13, t14, t15, t17)
+    };
+    let camera_vanishes = cam.vanishes(t5);
+    let (t20, t21) = if camera_vanishes {
+        (-0.5, 1.0)
+    } else {
+        (t20, t21)
+    };
     let t23 = RxBody * RzBody * t13 * t15;
     let t24 = RyBody * t6 * t11 * t12;
     let t25 = RyBody * t6 * t14 * t17 * 2.0;
     let t26 = sin(t18);
     let t27 = 1.0 / sqrt(t5);
     let t28 = 1.0 / sqrt(t9);
+    let (t26, t27) = if camera_vanishes {
+        (1.0, 1.0)
+    } else {
+        (t26, t27)
+    };
+    let t28 = if body_vanishes { 1.0 } else { t28 };
     let t29 = t6 * t11 * t12;
     let t30 = RxBody * RyBody * RzBody * t11 * t12;
     let t31 = RxBody * RyBody * RzBody * t14 * t17 * 2.0;

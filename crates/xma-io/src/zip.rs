@@ -14,8 +14,11 @@
 //! QuaZip's file-name codec to `IBM866` (code page 866) for both reading and writing
 //! (`ui/ProjectFileIO.cpp:2315` and `:2417`, parity ledger F6). QuaZip 1.x decodes a name
 //! as UTF-8 when the entry's general-purpose flag bit 11 is set, and with the codec
-//! otherwise; [`Entry::decoded_name`] does the same. [`encode_cp866`] is the inverse that a
-//! writer needs (characters outside code page 866 become `?`, as Qt's codec writes them).
+//! otherwise (`QuaZip::getCurrentFileName` and `QuaZip::getCurrentFileInfo`, `quazip.cpp`);
+//! [`Entry::decoded_name`] does the same. [`encode_name`] is the inverse the project writer
+//! uses: code page 866 for a name it can hold, as XMALab writes it, and UTF-8 with the flag
+//! for any other (ledger F86). [`encode_cp866`] alone turns the letters the code page lacks
+//! into `?`, as Qt's codec does.
 //!
 //! # Safety against hostile archives
 //!
@@ -756,6 +759,25 @@ pub fn encode_cp866(text: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Whether code page 866 has every character of `text`.
+#[must_use]
+pub fn cp866_holds(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_ascii() || CP866_HIGH.contains(&c))
+}
+
+/// The name of an entry as it is stored, and whether as UTF-8, which the entry's
+/// [`FLAG_UTF8`] must then say ([`PreparedArchive::set_utf8_names`]): code page 866, as
+/// XMALab 3 stores it, when that holds every character, else UTF-8 (ledger F86).
+#[must_use]
+pub fn encode_name(text: &str) -> (Vec<u8>, bool) {
+    if cp866_holds(text) {
+        (encode_cp866(text), false)
+    } else {
+        (text.as_bytes().to_vec(), true)
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Archives read from a file
 
@@ -1245,6 +1267,8 @@ pub struct PreparedArchive<'a> {
 struct PreparedEntry<'a> {
     name: &'a [u8],
     name_len: u16,
+    /// The name is UTF-8 ([`FLAG_UTF8`]).
+    utf8: bool,
     modified: DosDateTime,
     packed: Packed,
     csize: u32,
@@ -1395,6 +1419,7 @@ pub fn prepare_archive_with<'a>(
         prepared.push(PreparedEntry {
             name: e.name,
             name_len,
+            utf8: false,
             modified: e.modified,
             packed,
             csize,
@@ -1416,6 +1441,14 @@ pub fn prepare_archive_with<'a>(
 }
 
 impl PreparedArchive<'_> {
+    /// Says which entries' names are UTF-8, in the order of the entries: they are written
+    /// with [`FLAG_UTF8`]. Without this no entry has the flag, as XMALab writes them.
+    pub fn set_utf8_names(&mut self, utf8: impl IntoIterator<Item = bool>) {
+        for (e, u) in self.entries.iter_mut().zip(utf8) {
+            e.utf8 = u;
+        }
+    }
+
     /// The length of the archive in bytes.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -1433,14 +1466,15 @@ impl PreparedArchive<'_> {
     /// # Errors
     /// The writer's errors.
     pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        let flags = FLAG_DATA_DESCRIPTOR;
+        let flags =
+            |e: &PreparedEntry<'_>| FLAG_DATA_DESCRIPTOR | if e.utf8 { FLAG_UTF8 } else { 0 };
         let method = Method::Deflated.code();
         let mut head = Vec::with_capacity(LOCAL_LEN + 0xffff);
         for e in &self.entries {
             head.clear();
             put32(&mut head, SIG_LOCAL);
             put16(&mut head, QUAZIP_VERSION_NEEDED);
-            put16(&mut head, flags);
+            put16(&mut head, flags(e));
             put16(&mut head, method);
             put16(&mut head, e.modified.time);
             put16(&mut head, e.modified.date);
@@ -1464,7 +1498,7 @@ impl PreparedArchive<'_> {
             put32(&mut central, SIG_CENTRAL);
             put16(&mut central, QUAZIP_VERSION_MADE_BY);
             put16(&mut central, QUAZIP_VERSION_NEEDED);
-            put16(&mut central, flags);
+            put16(&mut central, flags(e));
             put16(&mut central, method);
             put16(&mut central, e.modified.time);
             put16(&mut central, e.modified.date);

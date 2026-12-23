@@ -16,6 +16,7 @@ use super::{
     export_frames, g, padded,
 };
 use crate::cfmt::format_qt_number;
+use crate::cparse::csv_label;
 
 /// Options of the rigid-body export. The default is what the GUI passes by default: one
 /// file, header, **filtered**, no frame column (`core/Settings.cpp:196-203`).
@@ -33,7 +34,8 @@ pub struct TransformationsOptions {
     pub frames: Option<FrameRange>,
     /// Which faults of XMALab 3 to reproduce: [`CppCompat::export_details`] (ledger F25: a
     /// zero translation written `-0`, file names with an empty description, line ends
-    /// without bodies). Default: fixed.
+    /// without bodies; ledger F96: names with a comma, a quote or a line break not quoted).
+    /// Default: fixed.
     pub compat: CppCompat,
 }
 
@@ -118,12 +120,12 @@ fn filter_suffix(trial: &Trial, body: usize, filtered: bool) -> String {
     }
 }
 
-/// The 16 header names of one body, without a line end.
+/// The 16 header names of one body, without a line end, quoted where needed ([`csv_label`]).
 ///
 /// Ported from core/Trial.cpp:986-1001 (ledger F3: the names do not match the layout).
-fn header_body(out: &mut String, trial: &Trial, body: usize, filtered: bool) {
+fn header_body(out: &mut String, trial: &Trial, body: usize, opts: &TransformationsOptions) {
     let name = body_export_name(&trial.rigid_bodies[body].description, body);
-    let suffix = filter_suffix(trial, body, filtered);
+    let suffix = filter_suffix(trial, body, opts.filtered);
     const NAMES: [&str; 16] = [
         "_R11", "_R12", "_R13", "_01", "_R21", "_R22", "_R23", "_02", "_R31", "_R32", "_R33",
         "_03", "_TX", "_TY", "_TZ", "_1",
@@ -132,9 +134,10 @@ fn header_body(out: &mut String, trial: &Trial, body: usize, filtered: bool) {
         if k > 0 {
             out.push(',');
         }
-        out.push_str(&name);
-        out.push_str(n);
-        out.push_str(&suffix);
+        out.push_str(&csv_label(
+            &format!("{name}{n}{suffix}"),
+            opts.compat.export_details,
+        ));
     }
 }
 
@@ -190,7 +193,7 @@ pub fn transformations_file(
             out.push_str("Frame,");
         }
         for (k, &b) in bodies.iter().enumerate() {
-            header_body(&mut out, trial, b, opts.filtered);
+            header_body(&mut out, trial, b, opts);
             out.push(if k != bodies.len() - 1 { ',' } else { '\n' });
         }
     }
@@ -231,7 +234,7 @@ pub fn transformations_body_file(
         if opts.frames.is_some() {
             out.push_str("Frame,");
         }
-        header_body(&mut out, trial, body, opts.filtered);
+        header_body(&mut out, trial, body, opts);
         out.push('\n');
     }
     for f in export_frames(opts.frames, trial.n_frames) {

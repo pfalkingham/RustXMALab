@@ -27,6 +27,33 @@
 //! and folders interleaved, hidden names (starting with `.`) left out because `QDir`'s
 //! default filter skips them. Empty folders give no entry.
 //!
+//! # What the default mode does with names (ledger F20, F86 to F89)
+//!
+//! The effects above lose data, so they are kept in the XMALab 3 mode only. In the default
+//! mode a file is stored, or the save is refused, or the loss is reported:
+//!
+//! - hidden names are archived (XMALab 3 extracts and reads them; only its own save leaves
+//!   them out);
+//! - an event whose name cannot be a file's, or is another file's, is stored in a file of
+//!   another name (`event_files`), and so are the points of two images of a camera whose
+//!   file names differ only in the extension (`csv_bases`) and the references of a cube
+//!   whose two files have one name (`references_file`). `project.xml` names each file, and
+//!   XMALab 3 reads the file it names;
+//! - the list of videos of a camera whose name has a separator is stored in the folder that
+//!   the name stands for, where XMALab 3 looks for it;
+//! - two trials that would share a folder, and a trial or camera whose name no folder can
+//!   have or `project.xml` cannot hold, refuse the save ([`WriteError::Data`], naming them):
+//!   the project would not open again, or not with their data;
+//! - any other file left out or replaced is reported in [`ProjectEntries::dropped`]. For
+//!   example: two cameras of one name (the program makes none), whose lists of videos XMALab 3
+//!   and the reader find by the camera's name alone; a picture whose name has a character
+//!   that `project.xml` cannot hold; two carried pictures of one name (a new dataset gives
+//!   each a name of its own, ledger F92);
+//! - a name code page 866 cannot hold is stored as UTF-8 ([`crate::zip::encode_name`]);
+//! - a line break in the name of a marker, a rigid body or a reference is stored as a space
+//!   (`one_line`), and a character that `project.xml` cannot hold is left out of the name of an
+//!   event. Neither is reported; the data are stored.
+//!
 //! Line ends are `\n` on every platform (the Linux build's), path separators in
 //! `project.xml` are `/` (ledger F5), and numbers in data files have 17 significant digits
 //! (ledger F10). Archive entries are written by [`crate::zip::write_archive`].
@@ -62,11 +89,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use xma_model::{
-    AdjustedView, CalibrationObject, CalibrationType, Camera, CppCompat, Marker, Project,
-    RigidBody, Trial, VirtualPointSource,
+    AdjustedView, CalibrationFrame, CalibrationObject, CalibrationType, Camera, CppCompat, Marker,
+    Project, RigidBody, Trial, VirtualPointSource,
 };
 
 use crate::cfmt::{
@@ -75,7 +102,10 @@ use crate::cfmt::{
 use crate::project_read::{Attachment, LoadedProject};
 use crate::settings_entry::{SETTINGS_ENTRY, write_settings};
 use crate::xml::XmlWriter;
-use crate::zip::{DosDateTime, NewEntry, ZipError, encode_cp866, prepare_archive, write_archive};
+use crate::zip::{
+    DosDateTime, NewEntry, PreparedArchive, ZipError, decode_cp866, encode_cp866, encode_name,
+    prepare_archive,
+};
 
 /// The archive comment XMALab writes (`ui/ProjectFileIO.cpp`, `saveProject`).
 pub const ARCHIVE_COMMENT: &str = "XROMM Project File";
@@ -96,6 +126,13 @@ pub const PROJECT_FILE_VERSION: &str = "0.3";
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtraFiles<'a> {
     files: BTreeMap<String, Cow<'a, [u8]>>,
+    /// See [`ExtraFiles::speed_not_known`].
+    without_speed: BTreeSet<usize>,
+    /// See [`ExtraFiles::frames_not_known`].
+    without_frames: BTreeSet<usize>,
+    /// The names of which two carried files with different data were given
+    /// ([`ExtraFiles::insert_borrowed`]): the first is lost, which a save reports.
+    replaced: BTreeSet<String>,
 }
 
 /// [`ExtraFiles`] that owns its data.
@@ -110,14 +147,24 @@ impl<'a> ExtraFiles<'a> {
     /// Adds or replaces an entry. The name is resolved as a path (`\` is a separator,
     /// `a//b` is `a/b`).
     pub fn insert(&mut self, name: &str, data: Vec<u8>) {
-        self.files
-            .insert(resolve(name).unwrap_or_default(), Cow::Owned(data));
+        let key = resolve(name).unwrap_or_default();
+        self.replaced.remove(&key);
+        self.files.insert(key, Cow::Owned(data));
     }
 
-    /// [`ExtraFiles::insert`] of data that stays where it is.
+    /// Adds a file the project carries, whose data stays where it is. The last of two files
+    /// of one name is kept; when it is used and the first was another file, the save
+    /// reports the loss ([`ProjectEntries::dropped`], ledger F88).
     pub fn insert_borrowed(&mut self, name: &str, data: &'a [u8]) {
-        self.files
-            .insert(resolve(name).unwrap_or_default(), Cow::Borrowed(data));
+        self.carry(name, Cow::Borrowed(data));
+    }
+
+    fn carry(&mut self, name: &str, data: Cow<'a, [u8]>) {
+        let key = resolve(name).unwrap_or_default();
+        if self.files.get(&key).is_some_and(|old| *old != data) {
+            self.replaced.insert(key.clone());
+        }
+        self.files.insert(key, data);
     }
 
     /// The attachments that are files (not folders), borrowed: what
@@ -131,6 +178,19 @@ impl<'a> ExtraFiles<'a> {
             }
         }
         extras
+    }
+
+    /// Says that the recording speed of a trial (its index in the project) is not known: its
+    /// video was not there. It is then not stored, so that it is taken from the video once
+    /// that is found (ledger F91; not in [`CppCompat::XMALAB3`]).
+    pub fn speed_not_known(&mut self, trial: usize) {
+        self.without_speed.insert(trial);
+    }
+
+    /// The same for its frame count: the one it has is that of a video which may be another
+    /// trial's. (A count of 0 is never stored.)
+    pub fn frames_not_known(&mut self, trial: usize) {
+        self.without_frames.insert(trial);
     }
 
     /// The data of an entry, if supplied.
@@ -152,7 +212,7 @@ impl From<&[Attachment]> for Extras {
         let mut extras = Extras::new();
         for a in attachments {
             if !a.entry.is_dir() {
-                extras.insert(&a.name, a.data.clone());
+                extras.carry(&a.name, Cow::Owned(a.data.clone()));
             }
         }
         extras
@@ -164,7 +224,7 @@ impl From<Vec<Attachment>> for Extras {
         let mut extras = Extras::new();
         for a in attachments {
             if !a.entry.is_dir() {
-                extras.insert(&a.name, a.data);
+                extras.carry(&a.name, Cow::Owned(a.data));
             }
         }
         extras
@@ -192,7 +252,9 @@ pub struct WriteOptions {
     /// Which faults of XMALab 3 to reproduce; writing looks at
     /// [`CppCompat::drop_unreadable_mesh`] (ledger F18): with it, a body's mesh is written
     /// only when its file could be read ([`RigidBody::mesh_readable`] not `Some(false)`), as
-    /// the C++ writes only a mesh it holds. Default: fixed, every mesh path written.
+    /// the C++ writes only a mesh it holds. Default: fixed, every mesh path written. Names
+    /// are stored as XMALab 3 stores them (ledger F20, F86 to F89) in
+    /// [`CppCompat::XMALAB3`] itself.
     pub compat: CppCompat,
 }
 
@@ -216,7 +278,8 @@ pub enum WriteError {
     Zip(ZipError),
     /// An image the C++ would write is not in [`Extras`] (images are not encoded here).
     MissingImage(String),
-    /// The model is inconsistent in a way the C++ would read out of bounds on.
+    /// The model is inconsistent in a way the C++ would read out of bounds on, or two of its
+    /// trials, or a trial's or camera's name, cannot be stored (ledger F88, F89).
     Data(String),
 }
 
@@ -255,8 +318,12 @@ pub struct ProjectEntries {
     pub not_written: Vec<String>,
     /// Extras that are not part of the project as saved, sorted by name.
     pub unused_extras: Vec<String>,
-    /// Files the C++ would write but would leave out of the archive or not write at all:
-    /// hidden names, paths outside the project folder, files in folders that do not exist.
+    /// Files that are part of the project but are not in the archive, or would not be found in
+    /// it, one line each; empty when every file is stored. In the default mode (ledger F88)
+    /// `<file>: <reason>`, in words for the user: a file whose name cannot be stored, or one
+    /// replaced by another file of the same name. In the XMALab 3 mode the names of the files the C++ leaves out
+    /// of the archive or does not write at all: hidden names, paths outside the project
+    /// folder, files in folders that do not exist.
     pub dropped: Vec<String>,
 }
 
@@ -336,9 +403,8 @@ fn write_zipped<D: AsRef<[u8]>>(
     files: &[(String, D)],
     modified: DosDateTime,
 ) -> Result<(), WriteError> {
-    let names = cp866_names(files);
-    let list = new_entries(files, &names, modified);
-    let archive = prepare_archive(&list, ARCHIVE_COMMENT.as_bytes()).map_err(WriteError::Zip)?;
+    let names = stored_names(files);
+    let archive = prepare(files, &names, modified)?;
     write_file_atomically(path, |f| {
         let mut w = std::io::BufWriter::with_capacity(1 << 16, f);
         archive.write_to(&mut w)?;
@@ -347,7 +413,8 @@ fn write_zipped<D: AsRef<[u8]>>(
     })
 }
 
-/// Writes to a temporary file next to `path`, then renames it over `path`.
+/// Writes to a temporary file next to `path`, then renames it over `path`; when `path` is a
+/// symbolic link, both next to and over the file it leads to ([`file_written`]).
 ///
 /// The temporary file is flushed to the disk before the rename, and removed when any step
 /// fails, so a failed write leaves the previous file as it was and no partial file behind
@@ -357,14 +424,8 @@ fn write_file_atomically(
     path: &Path,
     write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> Result<(), WriteError> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".{file_name}.{}.{n}.tmp", std::process::id()));
+    let path = &file_written(path);
+    let tmp = temporary_path(path);
     let written = std::fs::File::create(&tmp).and_then(|mut f| {
         write(&mut f)?;
         f.sync_all()
@@ -374,6 +435,65 @@ fn write_file_atomically(
         let _ = std::fs::remove_file(&tmp);
         WriteError::Io(e)
     })
+}
+
+/// The file a write to `path` really writes: where a symbolic link leads, also when no file
+/// is there, so that the link stays; `path` itself when it is none.
+fn file_written(path: &Path) -> PathBuf {
+    let mut path = path.to_path_buf();
+    // A link to a link; no more of them than a system follows.
+    for _ in 0..40 {
+        let Ok(to) = std::fs::read_link(&path) else {
+            break;
+        };
+        path = path.with_file_name(to);
+    }
+    path
+}
+
+/// The next temporary file for a write to `path`.
+fn temporary_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(".{file_name}.{}.{n}.tmp", std::process::id()))
+}
+
+/// Whether a project can be saved as `path`, asked before work that takes long: `path` names
+/// a file, one that is there may be written to, and the temporary file of a save can be made
+/// beside it (it is made and removed).
+///
+/// # Errors
+/// Why it cannot.
+pub fn check_can_save(path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let text = path.to_string_lossy();
+    let name = text.rsplit(std::path::is_separator).next();
+    if matches!(name.unwrap_or_default(), "" | "." | "..") {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "not the name of a file",
+        ));
+    }
+    if let Ok(there) = std::fs::metadata(path) {
+        if there.is_dir() {
+            return Err(ErrorKind::IsADirectory.into());
+        }
+        if there.permissions().readonly() {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "the file is read-only",
+            ));
+        }
+    }
+    let tmp = temporary_path(&file_written(path));
+    // The save's own call: a file of this name left by a killed run is replaced.
+    std::fs::File::create(&tmp)?;
+    std::fs::remove_file(&tmp)
 }
 
 /// The bytes of a `.xma` file for a project. See [`write_project`].
@@ -387,7 +507,8 @@ pub fn write_project_bytes(
 }
 
 /// Zips entries as `zipFromFolderToFile` does, with the archive comment
-/// [`ARCHIVE_COMMENT`] and names in code page 866 (ledger F6).
+/// [`ARCHIVE_COMMENT`] and names in code page 866, or in UTF-8 where that lacks a letter
+/// (ledger F6, F86; entries made in the XMALab 3 mode have `?` for such a letter).
 pub fn zip_entries(entries: &ProjectEntries, modified: DosDateTime) -> Result<Vec<u8>, WriteError> {
     zip_files(&entries.files, modified)
 }
@@ -397,29 +518,37 @@ fn zip_files<D: AsRef<[u8]>>(
     files: &[(String, D)],
     modified: DosDateTime,
 ) -> Result<Vec<u8>, WriteError> {
-    let names = cp866_names(files);
-    let list = new_entries(files, &names, modified);
-    write_archive(&list, ARCHIVE_COMMENT.as_bytes()).map_err(WriteError::Zip)
+    let names = stored_names(files);
+    let archive = prepare(files, &names, modified)?;
+    let mut out = Vec::with_capacity(archive.len());
+    archive.write_to(&mut out).map_err(WriteError::Io)?;
+    Ok(out)
 }
 
-fn cp866_names<D>(files: &[(String, D)]) -> Vec<Vec<u8>> {
-    files.iter().map(|(n, _)| encode_cp866(n)).collect()
+/// Each file's name as the archive stores it ([`encode_name`]).
+fn stored_names<D>(files: &[(String, D)]) -> Vec<(Vec<u8>, bool)> {
+    files.iter().map(|(n, _)| encode_name(n)).collect()
 }
 
-fn new_entries<'a, D: AsRef<[u8]>>(
+/// The files compressed, under the names of [`stored_names`].
+fn prepare<'a, D: AsRef<[u8]>>(
     files: &'a [(String, D)],
-    names: &'a [Vec<u8>],
+    names: &'a [(Vec<u8>, bool)],
     modified: DosDateTime,
-) -> Vec<NewEntry<'a>> {
-    files
+) -> Result<PreparedArchive<'a>, WriteError> {
+    let list: Vec<NewEntry<'a>> = files
         .iter()
         .zip(names)
-        .map(|((_, data), name)| NewEntry {
+        .map(|((_, data), (name, _))| NewEntry {
             name,
             data: data.as_ref(),
             modified,
         })
-        .collect()
+        .collect();
+    let mut archive =
+        prepare_archive(&list, ARCHIVE_COMMENT.as_bytes()).map_err(WriteError::Zip)?;
+    archive.set_utf8_names(names.iter().map(|&(_, utf8)| utf8));
+    Ok(archive)
 }
 
 /// The files of a project in archive order, with their contents.
@@ -467,18 +596,38 @@ pub fn project_entries_borrowed<'e>(
         })?);
     }
     check_project(project, &trials)?;
+    let xmalab3 = names_as_xmalab3(options.compat);
+    if !xmalab3 {
+        check_trial_folders(&trials, &trial_indices)?;
+    }
 
     let mut s = Saver {
-        folder: Folder::default(),
+        folder: Folder {
+            xmalab3,
+            ..Folder::default()
+        },
         extras,
         used: BTreeSet::new(),
         not_written: Vec::new(),
+        summaries: BTreeSet::new(),
     };
 
     // saveProject: project.xml, then the portal summary.
     s.write(
         "project.xml",
-        write_project_file(project, &trials, options.compat).into_bytes(),
+        write_project_file(
+            project,
+            &trials,
+            |k| {
+                let t = &trial_indices[k];
+                (
+                    extras.without_frames.contains(t),
+                    extras.without_speed.contains(t),
+                )
+            },
+            options.compat,
+        )
+        .into_bytes(),
     );
     s.write_extra("xma_metadata.xml");
 
@@ -494,9 +643,9 @@ pub fn project_entries_borrowed<'e>(
     // Cameras.
     for cam in &project.cameras {
         let dir = cam.name.as_str();
-        s.folder.mkpath(dir);
-        s.folder.mkpath(&format!("{dir}/data"));
-        save_camera(&mut s, project, cam)?;
+        s.make_folder("camera", dir, dir)?;
+        s.make_folder("camera", dir, &format!("{dir}/data"))?;
+        save_camera(&mut s, project, cam, options.compat)?;
     }
 
     // Calibration object.
@@ -517,23 +666,28 @@ pub fn project_entries_borrowed<'e>(
                 format_g17(p.z)
             ));
         }
-        s.write(
-            &format!("CalibrationObject/{}", frame.frame_specification_filename),
-            spec.into_bytes(),
-        );
+        let references = references_file(frame, options.compat);
+        // A project without a cube has one name for both files, with nothing in them.
+        let no_cube = frame.points.is_empty() && frame.reference_ids.is_empty();
+        if !(no_cube && references == frame.frame_specification_filename) {
+            s.write(
+                &format!("CalibrationObject/{}", frame.frame_specification_filename),
+                spec.into_bytes(),
+            );
+        }
         let mut refs = String::new();
         for (id, name) in frame.reference_ids.iter().zip(&frame.reference_names) {
             refs.push_str(&format!("{} {name}\n", format_int(i64::from(*id) + 1)));
         }
         s.write(
-            &format!("CalibrationObject/{}", frame.references_filename),
+            &format!("CalibrationObject/{references}"),
             refs.into_bytes(),
         );
     }
 
     // Trials.
     for trial in &trials {
-        save_trial(&mut s, project, trial)?;
+        save_trial(&mut s, project, trial, options.compat)?;
     }
 
     // ConsoleDockWidget::save
@@ -544,7 +698,19 @@ pub fn project_entries_borrowed<'e>(
         s.write("log.html", Vec::new());
     }
 
+    if !xmalab3 {
+        for name in extras.replaced.intersection(&s.used) {
+            s.folder.drop_file(name, SAME_NAME);
+        }
+    }
+
     let (mut files, dropped) = s.folder.archive_order_borrowed();
+    if xmalab3 {
+        // Ledger F6: a letter code page 866 lacks is a `?` in the archive.
+        for (name, _) in &mut files {
+            *name = decode_cp866(&encode_cp866(name));
+        }
+    }
     // Not written by XMALab: the settings that change results (ledger A10), last, so that
     // every entry XMALab writes keeps its place. XMALab 3 ignores the entry on loading and
     // drops it on saving ([`crate::settings_entry`]).
@@ -602,16 +768,20 @@ type FolderFile<'e> = (String, Cow<'e, [u8]>);
 /// borrowed from it.
 #[derive(Default)]
 struct Folder<'e> {
+    /// Hidden names are left out and files replaced as the C++ does, without a word
+    /// ([`names_as_xmalab3`]); otherwise every loss is noted in `dropped` (ledger F88).
+    xmalab3: bool,
     dirs: BTreeSet<String>,
     files: BTreeMap<String, Cow<'e, [u8]>>,
     dropped: Vec<String>,
 }
 
 impl<'e> Folder<'e> {
-    /// `QDir().mkpath(path)`: the folder and every folder above it.
-    fn mkpath(&mut self, path: &str) {
-        let Some(p) = resolve_linux(path) else {
-            return;
+    /// `QDir().mkpath(path)`: the folder and every folder above it. False when it cannot be
+    /// made.
+    fn mkpath(&mut self, path: &str) -> bool {
+        let Some(p) = self.resolve(path) else {
+            return false;
         };
         let mut cur = String::new();
         for part in p.split('/').filter(|s| !s.is_empty()) {
@@ -620,25 +790,59 @@ impl<'e> Folder<'e> {
             }
             cur.push_str(part);
             if self.files.contains_key(&cur) {
-                return; // a file is in the way; mkpath fails
+                return false; // a file is in the way; mkpath fails
             }
             self.dirs.insert(cur.clone());
         }
+        true
+    }
+
+    /// The path of an entry; `None` when it leaves the folder. In the default mode `\`
+    /// separates too when that is decided, as it does for the reader and on Windows.
+    fn resolve(&self, path: &str) -> Option<String> {
+        if !self.xmalab3 {
+            resolve(path)?;
+        }
+        resolve_linux(path)
+    }
+
+    /// Notes that `path` is not in the archive, or will not be found in it, and why
+    /// (ledger F88).
+    fn drop_file(&mut self, path: &str, reason: &str) {
+        self.dropped.push(if self.xmalab3 {
+            path.to_owned()
+        } else {
+            format!("{}: {reason}", shown(path))
+        });
     }
 
     /// `std::ofstream` (or `QFile`, `cv::imwrite`) on `path`: replaces the file, or writes
     /// nothing when the folder does not exist or the path is a folder.
     fn write(&mut self, path: &str, data: impl Into<Cow<'e, [u8]>>) {
+        const NOT_A_NAME: &str = "a project file cannot store a file of this name";
         let data = data.into();
-        let Some(p) = resolve_linux(path) else {
-            self.dropped.push(path.to_owned());
+        let Some(p) = self.resolve(path) else {
+            self.drop_file(path, NOT_A_NAME);
             return;
         };
         let parent = p.rsplit_once('/').map_or("", |(d, _)| d);
         let parent_ok = parent.is_empty() || self.dirs.contains(parent);
         if p.is_empty() || !parent_ok || self.dirs.contains(&p) {
-            self.dropped.push(path.to_owned());
+            self.drop_file(path, NOT_A_NAME);
             return;
+        }
+        if !self.xmalab3 {
+            if !path.chars().all(xml_holds) {
+                self.drop_file(
+                    path,
+                    "its name has a character that a project file cannot hold, so it is not \
+                     found when the project is opened",
+                );
+            }
+            // The same data twice (one image used twice) loses nothing.
+            if self.files.get(&p).is_some_and(|old| *old != data) {
+                self.drop_file(path, SAME_NAME);
+            }
         }
         self.files.insert(p, data);
     }
@@ -664,7 +868,7 @@ impl<'e> Folder<'e> {
         let mut root = Node::default();
         let mut dropped = self.dropped;
         for (path, data) in self.files {
-            if path.split('/').any(|c| c.starts_with('.')) {
+            if self.xmalab3 && path.split('/').any(|c| c.starts_with('.')) {
                 dropped.push(path);
                 continue;
             }
@@ -729,6 +933,8 @@ struct Saver<'e, 'x> {
     extras: &'e ExtraFiles<'x>,
     used: BTreeSet<String>,
     not_written: Vec<String>,
+    /// The names of the trials' summaries so far ([`free_name`]).
+    summaries: BTreeSet<String>,
 }
 
 impl Saver<'_, '_> {
@@ -736,13 +942,48 @@ impl Saver<'_, '_> {
         self.folder.write(path, Cow::Owned(data));
     }
 
+    /// Makes `folder`, a folder of the `what` ("trial", "camera") named `name`. In the
+    /// default mode the save is refused when it cannot be made (`..`, a name the project's
+    /// own files have) or when `project.xml` cannot hold the name (`\u{7}`):
+    /// the project would not open again without the files in it (ledger F88).
+    fn make_folder(&mut self, what: &str, name: &str, folder: &str) -> Result<(), WriteError> {
+        let bad = name.chars().find(|&c| !xml_holds(c));
+        if (self.folder.mkpath(folder) && bad.is_none()) || self.folder.xmalab3 {
+            return Ok(());
+        }
+        let why = bad.map_or_else(
+            || "a project file has no place for this name".to_owned(),
+            |c| {
+                format!(
+                    "a project file cannot hold the character {} in a name",
+                    c.escape_unicode()
+                )
+            },
+        );
+        // No control renames a camera (the program names them itself).
+        let todo = if what == "trial" {
+            format!(". Give the trial another name ({RENAME_TRIAL}) or delete it, and save again")
+        } else {
+            String::new()
+        };
+        Err(WriteError::Data(format!(
+            "the {what} '{}' cannot be stored: {why}{todo}",
+            shown(name)
+        )))
+    }
+
     /// A file the C++ always writes and the model does not hold.
     fn write_extra(&mut self, name: &str) {
+        self.write_extra_as(name, name);
+    }
+
+    /// [`Saver::write_extra`], stored as `path`.
+    fn write_extra_as(&mut self, name: &str, path: &str) {
         let key = resolve(name).unwrap_or_default();
         match self.extras.get(&key) {
             Some(data) => {
                 self.used.insert(key);
-                self.folder.write(name, Cow::Borrowed(data));
+                self.folder.write(path, Cow::Borrowed(data));
             }
             None => self.not_written.push(key),
         }
@@ -763,7 +1004,166 @@ impl Saver<'_, '_> {
 }
 
 // ---------------------------------------------------------------------------------------
+// Names
+
+/// Whether names are stored as XMALab 3 stores them, with what it loses (ledger F20, F86 to
+/// F89): in the XMALab 3 mode only.
+fn names_as_xmalab3(compat: CppCompat) -> bool {
+    compat == CppCompat::XMALAB3
+}
+
+/// Whether `project.xml` can hold a character ([`XmlWriter::attribute`] leaves the others
+/// out, as Qt does).
+fn xml_holds(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && !matches!(c, '\u{fffe}' | '\u{ffff}'))
+}
+
+/// A name as a message shows it: a character `project.xml` cannot hold is written out
+/// (`\u{7}`), since most of them cannot be seen.
+fn shown(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if xml_holds(c) {
+            out.push(c);
+        } else {
+            out.extend(c.escape_unicode());
+        }
+    }
+    out
+}
+
+/// Why a file is reported that another file of the same name replaces.
+const SAME_NAME: &str = "two files of the project have this name; only the last is stored";
+
+/// Where a trial's name is changed.
+const RENAME_TRIAL: &str = "Change Trial Data, which needs its videos";
+
+/// `base`, or `base_2`, `base_3`, ... when `path` of it is in `used` already; adds the path
+/// used. Compared ignoring case, as the file systems of Windows and macOS do.
+fn free_name(used: &mut BTreeSet<String>, base: &str, path: impl Fn(&str) -> String) -> String {
+    let mut name = base.to_owned();
+    let mut n = 2;
+    while !used.insert(path(&name).to_lowercase()) {
+        name = format!("{base}_{n}");
+        n += 1;
+    }
+    name
+}
+
+/// The file of each event of a trial. XMALab 3: `<trial>/data/<event>.csv`, whatever the
+/// name. Default (ledger F88): the same, except that a separator, or a character that
+/// `project.xml` cannot hold, is replaced by `_`, and a name another event, a marker file or a rigid-body file
+/// of the trial has gets `_2`, `_3`, ...
+fn event_files(trial: &Trial, compat: CppCompat) -> Vec<String> {
+    let t = trial.name.as_str();
+    let path = |name: &str| format!("{t}/data/{name}.csv");
+    if names_as_xmalab3(compat) {
+        return trial.events.iter().map(|e| path(&e.name)).collect();
+    }
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    if !trial.events.is_empty() {
+        for k in 0..trial.markers.len() {
+            used.extend(MARKER_FILES.map(|w| marker_file(t, k, w).to_lowercase()));
+        }
+        for (k, b) in trial.rigid_bodies.iter().enumerate() {
+            used.extend(BODY_FILES.map(|w| body_file(t, k, w).to_lowercase()));
+            for p in 0..b.virtual_points.len() {
+                used.extend(VIRTUAL_POINT_FILES.map(|w| dummy_file(t, k, p, w).to_lowercase()));
+            }
+        }
+    }
+    trial
+        .events
+        .iter()
+        .map(|e| {
+            let base = e
+                .name
+                .replace(|c: char| matches!(c, '/' | '\\') || !xml_holds(c), "_");
+            path(&free_name(&mut used, &base, path))
+        })
+        .collect()
+}
+
+/// The start of the names of the CSV files of a camera's undistortion grid and of each of
+/// its calibration images. XMALab 3: the image's file name without its extension. Default
+/// (ledger F88): the same, with `_2`, `_3`, ... for one that another image of the camera has
+/// (`cal.tif` and `cal.png`), whose points would be stored in the same files.
+fn csv_bases(cam: &Camera, compat: CppCompat) -> (String, Vec<String>) {
+    let mut used = BTreeSet::new();
+    let mut base = |name: &str| {
+        if names_as_xmalab3(compat) {
+            name.to_owned()
+        } else {
+            free_name(&mut used, name, str::to_owned)
+        }
+    };
+    let images = (0..cam.calibration_images.len())
+        .map(|i| base(&calibration_image_base(cam, i)))
+        .collect();
+    let grid = cam
+        .undistortion
+        .as_ref()
+        .map_or_else(String::new, |g| base(complete_base_name(&g.image_filename)));
+    (grid, images)
+}
+
+/// The file of the calibration cube's references. XMALab 3: the name of the file they were
+/// read from. Default (ledger F88): the same, with `_2` before the extension when the file
+/// of the cube's coordinates has this name too, which the references would replace.
+fn references_file(frame: &CalibrationFrame, compat: CppCompat) -> String {
+    let name = file_name(&frame.references_filename);
+    let coordinates = file_name(&frame.frame_specification_filename);
+    let empty = frame.points.is_empty() && frame.reference_ids.is_empty();
+    if names_as_xmalab3(compat) || empty || name.to_lowercase() != coordinates.to_lowercase() {
+        return frame.references_filename.clone();
+    }
+    let base = complete_base_name(name);
+    format!("{base}_2{}", &name[base.len()..])
+}
+
+/// One name of a list that has a name on each line: in the default mode a line break in it
+/// is a space (ledger F87), so that it stays one name.
+fn one_line(name: &str, compat: CppCompat) -> Cow<'_, str> {
+    if names_as_xmalab3(compat) || !name.contains(['\n', '\r']) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(name.replace(['\n', '\r'], " "))
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // Checks
+
+/// Ledger F89: refuses two trials that would be stored in the same folder, where the files
+/// of one would replace the other's. `indices` are the trials' places in the project.
+fn check_trial_folders(
+    trials: &[&std::sync::Arc<Trial>],
+    indices: &[usize],
+) -> Result<(), WriteError> {
+    let mut folders: BTreeMap<String, usize> = BTreeMap::new();
+    for (k, trial) in trials.iter().enumerate() {
+        // A name without a folder is refused by `Saver::make_folder`.
+        let Some(folder) = resolve(&trial.name) else {
+            continue;
+        };
+        if let Some(first) = folders.insert(folder, k) {
+            let (a, b) = (shown(&trials[first].name), shown(&trial.name));
+            let names = if a == b {
+                format!("have the same name, '{a}'")
+            } else {
+                format!("('{a}' and '{b}') have names that stand for the same folder")
+            };
+            return Err(WriteError::Data(format!(
+                "trials {} and {} {names}, so the points of one would replace the other's in \
+                 the file. Give one of them another name ({RENAME_TRIAL}) or delete one, and \
+                 save again",
+                indices[first] + 1,
+                indices[k] + 1
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Inconsistencies the C++ would index out of bounds on when saving.
 fn check_project(project: &Project, trials: &[&std::sync::Arc<Trial>]) -> Result<(), WriteError> {
@@ -828,9 +1228,12 @@ fn attr_number(compat: CppCompat, v: f64) -> String {
     }
 }
 
+/// `not_known`: for a trial's place in `trials`, [`ExtraFiles::frames_not_known`] and
+/// [`ExtraFiles::speed_not_known`].
 fn write_project_file(
     project: &Project,
     trials: &[&std::sync::Arc<Trial>],
+    not_known: impl Fn(usize) -> (bool, bool),
     compat: CppCompat,
 ) -> String {
     let mut w = XmlWriter::new();
@@ -886,7 +1289,7 @@ fn write_project_file(
                     "References",
                     &format!(
                         "CalibrationObject/{}",
-                        file_name(&frame.references_filename)
+                        file_name(&references_file(frame, compat))
                     ),
                 );
             }
@@ -900,8 +1303,8 @@ fn write_project_file(
         w.end_element();
     }
 
-    for trial in trials {
-        write_trial_xml(&mut w, project, trial, compat);
+    for (k, trial) in trials.iter().enumerate() {
+        write_trial_xml(&mut w, trial, not_known(k), compat);
     }
     w.end_document()
 }
@@ -963,8 +1366,9 @@ fn write_camera_xml(w: &mut XmlWriter, project: &Project, cam: &Camera, compat: 
         }
     }
 
+    let (grid_base, image_bases) = csv_bases(cam, compat);
     if let Some(grid) = &cam.undistortion {
-        let base = complete_base_name(&grid.image_filename);
+        let base = &grid_base;
         w.start_element("UndistortionGrid");
         w.attribute(
             "Filename",
@@ -1024,7 +1428,7 @@ fn write_camera_xml(w: &mut XmlWriter, project: &Project, cam: &Camera, compat: 
             w.attribute("isCalibrated", &qn(image.calibrated));
         }
         if calibrated {
-            let base = calibration_image_base(cam, count);
+            let base = &image_bases[count];
             for (element, suffix) in [
                 ("PointsDetectedAll", "PointsDetectedAll"),
                 ("PointsDetected", "PointsDetected"),
@@ -1049,6 +1453,25 @@ pub(crate) fn calibration_image_base(cam: &Camera, index: usize) -> String {
     complete_base_name(&calibration_image_name(cam, index)).to_owned()
 }
 
+/// The files of a marker ([`marker_file`]).
+const MARKER_FILES: [&str; 7] = [
+    "points2d",
+    "status2d",
+    "size",
+    "points3d",
+    "status3d",
+    "interpolation",
+    "reference3Dpoint",
+];
+/// The files of a rigid body ([`body_file`]).
+const BODY_FILES: [&str; 3] = [
+    "ReferenceNames",
+    "ReferencePoints3d",
+    "ReferencePoints3d_optimized",
+];
+/// The files of a virtual point ([`dummy_file`]).
+const VIRTUAL_POINT_FILES: [&str; 3] = ["PointReferences", "PointReferences2", "PointCoordinates"];
+
 pub(crate) fn marker_file(trial: &str, k: usize, what: &str) -> String {
     format!(
         "{trial}/data/Marker{}{what}.csv",
@@ -1071,7 +1494,12 @@ pub(crate) fn dummy_file(trial: &str, k: usize, p: usize, what: &str) -> String 
     )
 }
 
-fn write_trial_xml(w: &mut XmlWriter, _project: &Project, trial: &Trial, compat: CppCompat) {
+fn write_trial_xml(
+    w: &mut XmlWriter,
+    trial: &Trial,
+    (frames_not_known, speed_not_known): (bool, bool),
+    compat: CppCompat,
+) {
     let t = &trial.name;
     w.start_element("Trial");
     w.attribute("Name", t);
@@ -1088,25 +1516,33 @@ fn write_trial_xml(w: &mut XmlWriter, _project: &Project, trial: &Trial, compat:
             qnu(trial.reference_calibration_image)
         },
     );
-    w.attribute(
-        "recordingSpeed",
-        &attr_number(compat, trial.recording_speed),
-    );
+    // Ledger F91: a speed or count that is not known is left out, not stored as 0 or as
+    // another video's, which every later reading would believe. XMALab 3 opens such a file too: it takes both from
+    // the video at the stored path.
+    let unknown_as_0 = compat.frame_count_from_stored_path_only;
+    if unknown_as_0 || !speed_not_known {
+        w.attribute(
+            "recordingSpeed",
+            &attr_number(compat, trial.recording_speed),
+        );
+    }
     w.attribute(
         "cutOffFrequency",
         &attr_number(compat, trial.cutoff_frequency),
     );
     w.attribute("interpolate3D", &format_bool(trial.interpolate_3d));
-    w.attribute("nbImages", &qnu(trial.n_frames));
+    if unknown_as_0 || (trial.n_frames > 0 && !frames_not_known) {
+        w.attribute("nbImages", &qnu(trial.n_frames));
+    }
     if !trial.portal_metadata.is_empty() {
         w.attribute("MetaData", &format!("{t}/metadata.xml"));
     }
-    for e in &trial.events {
+    for (e, file) in trial.events.iter().zip(event_files(trial, compat)) {
         w.start_element("Event");
         w.attribute("Name", &e.name);
         w.attribute("Color", &e.color.to_hex());
         w.attribute("Draw", &format_bool(e.draw));
-        w.attribute("Filename", &format!("{t}/data/{}.csv", e.name));
+        w.attribute("Filename", &file);
         w.end_element();
     }
     for (k, m) in trial.markers.iter().enumerate() {
@@ -1239,8 +1675,14 @@ fn xyz(p: &xma_model::Point3) -> String {
 /// Ported from core/Camera.cpp, Camera::save, and core/CalibrationSequence.cpp,
 /// CalibrationSequence::save (with the save functions of `CalibrationImage` and
 /// `UndistortionObject` they call).
-fn save_camera(s: &mut Saver<'_, '_>, project: &Project, cam: &Camera) -> Result<(), WriteError> {
+fn save_camera(
+    s: &mut Saver<'_, '_>,
+    project: &Project,
+    cam: &Camera,
+    compat: CppCompat,
+) -> Result<(), WriteError> {
     let dir = &cam.name;
+    let (grid_base, image_bases) = csv_bases(cam, compat);
     if cam.calibrated {
         // Camera::saveCameraMatrix
         s.write(
@@ -1264,7 +1706,7 @@ fn save_camera(s: &mut Saver<'_, '_>, project: &Project, cam: &Camera) -> Result
     if let Some(grid) = &cam.undistortion {
         s.write_image(&format!("{dir}/{}", file_name(&grid.image_filename)))?;
         if grid.computed {
-            let base = complete_base_name(&grid.image_filename);
+            let base = &grid_base;
             s.write(
                 &format!("{dir}/data/{base}_PointsDetected.csv"),
                 points_comma_space(&grid.points_detected),
@@ -1297,7 +1739,7 @@ fn save_camera(s: &mut Saver<'_, '_>, project: &Project, cam: &Camera) -> Result
             s.write_image(&format!("{dir}/{}", calibration_image_name(cam, index)))?;
         }
         if image.calibrated > 0 {
-            let base = calibration_image_base(cam, index);
+            let base = &image_bases[index];
             // CalibrationImage::savePointsInlier
             let mut inlier = String::new();
             for v in &image.inlier {
@@ -1340,13 +1782,30 @@ fn save_camera(s: &mut Saver<'_, '_>, project: &Project, cam: &Camera) -> Result
 }
 
 /// The trial part of ui/ProjectFileIO.cpp, ProjectFileIO::saveProject.
-fn save_trial(s: &mut Saver<'_, '_>, project: &Project, trial: &Trial) -> Result<(), WriteError> {
+fn save_trial(
+    s: &mut Saver<'_, '_>,
+    project: &Project,
+    trial: &Trial,
+    compat: CppCompat,
+) -> Result<(), WriteError> {
     let t = &trial.name;
     if !trial.requires_recomputation {
-        s.write_extra(&format!("PrecisionInfo_{t}.txt"));
-        s.write_extra(&format!("MarkerDistances_{t}.txt"));
+        // With a separator in the name the C++ writes these two into a folder that does not
+        // exist (ledger F88). No program reads them back.
+        let stored = if names_as_xmalab3(compat) {
+            t.clone()
+        } else {
+            free_name(
+                &mut s.summaries,
+                &t.replace(['/', '\\'], "_"),
+                str::to_owned,
+            )
+        };
+        for what in ["PrecisionInfo", "MarkerDistances"] {
+            s.write_extra_as(&format!("{what}_{t}.txt"), &format!("{what}_{stored}.txt"));
+        }
     }
-    s.folder.mkpath(t);
+    s.make_folder("trial", t, t)?;
     if !trial.portal_metadata.is_empty() {
         // Trial::saveXMLData
         s.write(
@@ -1357,19 +1816,23 @@ fn save_trial(s: &mut Saver<'_, '_>, project: &Project, trial: &Trial) -> Result
     // Trial::save
     if !trial.is_default {
         for (i, video) in trial.videos.iter().enumerate() {
-            let cam = &project.cameras[i].name;
-            s.write(
-                &format!("{t}/{cam}_filenames_absolute.txt"),
-                text_lines(&video.filenames),
-            );
+            let path = format!("{t}/{}_filenames_absolute.txt", project.cameras[i].name);
+            if !names_as_xmalab3(compat)
+                && let Some((folder, _)) = path.rsplit_once('/')
+            {
+                // A separator in the camera's name names a folder that the C++ does not
+                // make (ledger F88). It extracts and finds the list there.
+                s.folder.mkpath(folder);
+            }
+            s.write(&path, text_lines(&video.filenames));
         }
     }
-    s.folder.mkpath(&format!("{t}/data"));
+    s.make_folder("trial", t, &format!("{t}/data"))?;
     // Trial::saveMarkers
-    let descriptions: Vec<&str> = trial
+    let descriptions: Vec<Cow<'_, str>> = trial
         .markers
         .iter()
-        .map(|m| m.description.as_str())
+        .map(|m| one_line(&m.description, compat))
         .collect();
     s.write(
         &format!("{t}/data/MarkerDescription.txt"),
@@ -1378,7 +1841,7 @@ fn save_trial(s: &mut Saver<'_, '_>, project: &Project, trial: &Trial) -> Result
     // Trial::saveRigidBodies
     let mut bodies = String::new();
     for b in &trial.rigid_bodies {
-        bodies.push_str(&b.description);
+        bodies.push_str(&one_line(&b.description, compat));
         bodies.push('[');
         let ids: Vec<String> = b
             .marker_indices
@@ -1390,17 +1853,14 @@ fn save_trial(s: &mut Saver<'_, '_>, project: &Project, trial: &Trial) -> Result
     }
     s.write(&format!("{t}/data/RigidBodies.txt"), bodies.into_bytes());
     // EventData::saveData: one bool per line.
-    for e in &trial.events {
-        s.write(
-            &format!("{t}/data/{}.csv", e.name),
-            crate::export::events::event_file(e).into_bytes(),
-        );
+    for (e, file) in trial.events.iter().zip(event_files(trial, compat)) {
+        s.write(&file, crate::export::events::event_file(e).into_bytes());
     }
     for (k, m) in trial.markers.iter().enumerate() {
         save_marker(s, t, k, m);
     }
     for (k, b) in trial.rigid_bodies.iter().enumerate() {
-        save_rigid_body(s, t, k, b);
+        save_rigid_body(s, t, k, b, compat);
     }
     Ok(())
 }
@@ -1469,12 +1929,14 @@ fn save_marker(s: &mut Saver<'_, '_>, t: &str, k: usize, m: &Marker) {
 
 /// Ported from core/RigidBody.cpp, RigidBody::save, RigidBody::saveOptimized (without
 /// header, as `saveProject` calls it) and RigidBody::saveDummy.
-fn save_rigid_body(s: &mut Saver<'_, '_>, t: &str, k: usize, b: &RigidBody) {
+fn save_rigid_body(s: &mut Saver<'_, '_>, t: &str, k: usize, b: &RigidBody, compat: CppCompat) {
     if b.references_set == 2 {
-        s.write(
-            &body_file(t, k, "ReferenceNames"),
-            text_lines(&b.reference_names),
-        );
+        let names: Vec<Cow<'_, str>> = b
+            .reference_names
+            .iter()
+            .map(|n| one_line(n, compat))
+            .collect();
+        s.write(&body_file(t, k, "ReferenceNames"), text_lines(&names));
         // The original points when optimised, else the working set; as many as the working
         // set has (checked in `check_project`).
         let points = if b.has_optimized_coordinates {
@@ -1557,7 +2019,10 @@ mod tests {
 
     #[test]
     fn folder_behaves_like_the_file_system() {
-        let mut f = Folder::default();
+        let mut f = Folder {
+            xmalab3: true,
+            ..Folder::default()
+        };
         f.mkpath("T/data");
         f.write("T/data/a.csv", b"1".to_vec());
         f.write("T/data/a.csv", b"2".to_vec());
@@ -1575,6 +2040,40 @@ mod tests {
             ]
         );
         assert_eq!(dropped.len(), 4, "{dropped:?}");
+    }
+
+    /// Ledger F88: outside the XMALab 3 mode hidden files are kept and every loss is told.
+    #[test]
+    fn folder_tells_what_it_loses() {
+        let mut f = Folder::default();
+        assert!(f.mkpath("T/data"));
+        f.write("T/data/a.csv", b"1".to_vec());
+        f.write("T/data/a.csv", b"1".to_vec()); // the same again: nothing is lost
+        f.write("T/.hidden.csv", b"6".to_vec());
+        assert!(f.dropped.is_empty(), "{:?}", f.dropped);
+        f.write("T/data/a.csv", b"2".to_vec());
+        f.write("T\\..\\..\\outside", b"5".to_vec());
+        f.write("T/data/bell\u{7}.csv", b"8".to_vec()); // told with the character shown
+        assert!(!f.mkpath(".."));
+        assert!(!f.mkpath("T/data/a.csv/x"));
+        let (files, dropped) = f.archive_order();
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["T/.hidden.csv", "T/data/a.csv", "T/data/bell\u{7}.csv"]
+        );
+        let told: Vec<&str> = dropped
+            .iter()
+            .map(|d| d.split_once(": ").expect("a reason").0)
+            .collect();
+        assert_eq!(
+            told,
+            [
+                "T/data/a.csv",
+                "T\\..\\..\\outside",
+                "T/data/bell\\u{7}.csv"
+            ]
+        );
     }
 
     #[test]

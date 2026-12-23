@@ -7,6 +7,7 @@ use xma_engine::denoise::{DenoiseJob, DenoiseReport, DenoiseSettings, odd, relin
 use xma_engine::tracking::TrialSources;
 use xma_engine::trial_images::{AllTrialsJob, TrialImageFormat, TrialImagesJob, TrialImagesSpec};
 use xma_engine::{Document, Edit, SaveOptions};
+use xma_model::CppCompat;
 use xma_vision::visual_filter::VisualFilter;
 
 use crate::args::{Opt, Parsed, number, one_based, parse, range};
@@ -20,7 +21,9 @@ fn trial_files(doc: &Document, trial: usize) -> Vec<Vec<std::path::PathBuf>> {
         .unwrap_or_default()
 }
 
-/// The two image exports of `xma export`.
+/// The two image exports of `xma export`. An image or file that is not written ends the
+/// command with an error at the end, the rest being written; in the XMALab 3 mode only a
+/// camera or an export that stops does.
 pub(crate) fn export_images(
     p: &Parsed,
     what: &str,
@@ -31,6 +34,7 @@ pub(crate) fn export_images(
 ) -> Result<(), CliError> {
     std::fs::create_dir_all(out)
         .map_err(|e| CliError::failed(format!("{}: {e}", out.display())))?;
+    let xmalab3 = doc.compat() == CppCompat::XMALAB3;
     if what == "all-trials" {
         let job = AllTrialsJob::new(doc, out, &|t| trial_files(doc, t), VisualFilter::default());
         let r = job.run(&mut |_| {}, &|| false);
@@ -44,6 +48,12 @@ pub(crate) fn export_images(
         ));
         if let Some(e) = r.error {
             return Err(CliError::failed(e));
+        }
+        if !r.problems.is_empty() && !xmalab3 {
+            return Err(CliError::failed(format!(
+                "{what}: not everything was written; problems: {} (listed above)",
+                r.problems.len()
+            )));
         }
         return Ok(());
     }
@@ -93,8 +103,24 @@ pub(crate) fn export_images(
     for pr in r.problems() {
         io.note(pr);
     }
-    if r.cameras.iter().any(|c| c.error.is_some()) {
-        return Err(CliError::failed(format!("{what}: a camera wrote nothing")));
+    // Cameras that stopped, and those after one whose folder could not be made.
+    let cameras = job.folders().len();
+    let stopped = cameras - r.cameras.iter().filter(|c| c.error.is_none()).count();
+    let skipped: usize = r.cameras.iter().map(|c| c.skipped.len()).sum();
+    let mut missing = Vec::new();
+    if stopped > 0 {
+        missing.push(format!(
+            "cameras that wrote nothing or stopped: {stopped} of {cameras}"
+        ));
+    }
+    if skipped > 0 {
+        missing.push(format!("images not written: {skipped}"));
+    }
+    if stopped > 0 || (skipped > 0 && !xmalab3) {
+        return Err(CliError::failed(format!(
+            "{what}: {} (reasons above)",
+            missing.join("; ")
+        )));
     }
     Ok(())
 }
@@ -240,6 +266,7 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
             ));
         };
         let frames = jobs.first().map_or(0, DenoiseJob::frames);
+        let mut whole = Ok(());
         if let Some(target) = p.value("output")
             && xma_engine::denoise::relink_due(doc, &reports, frames)
         {
@@ -256,13 +283,14 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
                 report.path.display(),
                 report.entries
             ));
+            whole = crate::saved_whole(&report, doc.compat(), io);
         }
         if !complete {
             return Err(CliError::failed(
                 "denoising did not finish for every camera",
             ));
         }
-        Ok(())
+        whole
     })
 }
 

@@ -16,10 +16,21 @@
 //! reader returns a [`ReadError`] naming the entry, line and column instead. Where the C++
 //! silently tolerates something (a referenced file that is absent, a colour it cannot
 //! parse) the reader does the same and adds a line to [`LoadedProject::warnings`].
+//!
+//! # Files that names have damaged (ledger F86 to F89)
+//!
+//! Earlier versions of this program, and XMALab 3, lose data over some names when saving.
+//! In the default mode these are read with what the file still holds, and a warning says what
+//! happened: entries stored with `?` for a letter code page 866 lacks are found
+//! (`Files::find`), and of two trials saved under one name, so to the same files, the later
+//! gets a name of its own (`Loader::repeated_trials`). Two names that became one name with
+//! `?` are not told apart: such a file mostly does not open, and the message says so and how
+//! to get at its files (`names_lost_together`). The XMALab 3 mode reads all of these as
+//! XMALab does.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use xma_model::{
@@ -37,7 +48,7 @@ use crate::cparse::{
 use crate::image_size::{ImageSize, image_size};
 use crate::settings_entry::{SETTINGS_ENTRY, parse_settings};
 use crate::xml::{Token, line_column, tokenize};
-use crate::zip::{Archive, Entry, ZipError};
+use crate::zip::{Archive, Entry, ZipError, cp866_holds};
 
 /// A loaded project and what the model does not hold.
 #[derive(Clone, Debug)]
@@ -53,7 +64,8 @@ pub struct LoadedProject {
     pub archive_comment: Vec<u8>,
     /// Per trial, in project order: where the frame count and recording speed came from.
     pub trial_sources: Vec<TrialSource>,
-    /// Things the C++ loader tolerates silently and a user might want to know.
+    /// Things the C++ loader tolerates silently and a user might want to know. Each about
+    /// one trial starts with [`about_trial`] (not in the XMALab 3 mode).
     pub warnings: Vec<String>,
     /// Where each setting of `project.algorithm_settings` came from, in
     /// [`xma_model::SETTING_NAMES`] order: [`ReadOptions::base_settings`] (`Default`), the
@@ -93,12 +105,19 @@ pub struct FileVersion {
 /// no `<Marker>` element.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrialSource {
-    /// `nbImages` was in the file. Otherwise the C++ takes it from the first camera's
-    /// video when the trial is constructed.
+    /// `nbImages` was in the file (and, by default, not 0: ledger F91). Otherwise the C++
+    /// takes it from the first camera's video when the trial is constructed.
     pub n_frames_from_file: bool,
-    /// `recordingSpeed` was in the file. Otherwise the C++ takes the first video's frame
-    /// rate.
+    /// `recordingSpeed` was in the file (and, by default, not 0 beside a frame count that is
+    /// not known: ledger F91). Otherwise the C++ takes the first video's frame rate.
     pub recording_speed_from_file: bool,
+    /// The frame count (and the recording speed, unless it was in the file) is that of a
+    /// video found by its name only ([`ReadOptions::find_video`]), with nothing in the file
+    /// to confirm that it is the trial's: a save leaves it out (ledger F91).
+    pub frames_unconfirmed: bool,
+    /// The project file the trial was imported from; `None` for the project's own. Not
+    /// stored: set by the import, for whoever must tell two trials of one name apart.
+    pub imported_from: Option<PathBuf>,
     /// Markers (0-based) that have a line in `MarkerDescription.txt` but no `<Marker>`
     /// element, for example from a blank last line. The C++ never runs `Marker::load` for
     /// them, so their size range is left uninitialised (ledger A52); every marker a save
@@ -123,8 +142,16 @@ pub struct ReadOptions<'a> {
     /// Opens a video file (`.avi`, `.mp4`, `.mov`, `.cine`) and reports its length and rate.
     /// Called only for a trial that lacks `nbImages` or `recordingSpeed`, as old project
     /// files do. Without it, or when it returns `None`, the reader does what the C++ does
-    /// for a video it cannot open: 0 frames and a rate of 0, with a warning.
+    /// for a video it cannot open: 0 frames and a rate of 0, with a warning. With it, and
+    /// by default, the frames of such a trial are counted from the rows of its marker files
+    /// (ledger F91, [`CppCompat::frame_count_from_stored_path_only`]).
     pub video_info: Option<VideoProbe<'a>>,
+    /// Looks for a video that [`ReadOptions::video_info`] could not open somewhere else, by
+    /// its name. A file found so may be another trial's: where the file or the trial's marker
+    /// files give the number of frames, it is believed only when it has as many; where they
+    /// do not, it is used with a warning, unless the trial's end frame is its last one
+    /// (ledger F91).
+    pub find_video: Option<VideoProbe<'a>>,
     /// Says whether a rigid body's mesh file loads, given the `Meshmodel` attribute exactly
     /// as stored. [`mesh_opens`] is the C++ test. Its answer is recorded in
     /// [`RigidBody::mesh_readable`], and the path, `DrawMeshmodel` and `MeshScale` are kept
@@ -144,7 +171,8 @@ pub struct ReadOptions<'a> {
     /// Settings that override both (the command line). Applied after the project's.
     pub overrides: SettingsPatch,
     /// Which faults of XMALab 3 to reproduce; reading looks at
-    /// [`CppCompat::drop_unreadable_mesh`] (ledger F18). Default: fixed.
+    /// [`CppCompat::drop_unreadable_mesh`] (ledger F18). Default: fixed. Names are read as
+    /// XMALab 3 reads them (ledger F86, F87, F89) in [`CppCompat::XMALAB3`] itself.
     pub compat: CppCompat,
 }
 
@@ -191,6 +219,7 @@ impl fmt::Debug for ReadOptions<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadOptions")
             .field("video_info", &self.video_info.map(|_| "<fn>"))
+            .field("find_video", &self.find_video.map(|_| "<fn>"))
             .field("mesh_loads", &self.mesh_loads.map(|_| "<fn>"))
             .field("base_settings", &self.base_settings)
             .field("overrides", &self.overrides)
@@ -543,6 +572,12 @@ pub fn read_project_bytes(
         column: Some(e.column),
     })?;
     files.nonfinite = !options.compat.nonfinite_values_kept;
+    let xmalab3 = options.compat == CppCompat::XMALAB3;
+    let mut lost_together = None;
+    if !xmalab3 {
+        files.index_question_marks();
+        lost_together = names_lost_together(&files, &tokens);
+    }
     let mut loader = Loader {
         files,
         options,
@@ -554,13 +589,30 @@ pub fn read_project_bytes(
         camera_ids: Vec::new(),
         warnings,
         checkerboard_axis_stored: false,
+        repeated: HashMap::new(),
     };
+    if !xmalab3 {
+        loader.repeated = loader.repeated_trials();
+    }
     // `Project::Project` starts with an internal calibration (`core/Project.cpp`).
     loader.project.calibration_type = CalibrationType::Internal;
     loader.project.algorithm_settings = settings;
-    let (file_version, active_trial) = loader.read_project_file()?;
+    if let Some(m) = &lost_together {
+        loader.warnings.push(format!(
+            "{m}. Do not save over this file: what is not found now would not be in it any more"
+        ));
+    }
+    // Where it does not open for that reason, the reason is told too.
+    let explain = |mut e: ReadError| {
+        if let (Some(m), ReadErrorKind::Data(message)) = (&lost_together, &mut e.kind) {
+            message.push_str(". The likely reason: ");
+            message.push_str(m);
+        }
+        e
+    };
+    let (file_version, active_trial) = loader.read_project_file().map_err(explain)?;
     let axis_stored = loader.checkerboard_axis_stored;
-    let mut loaded = loader.finish(file_version, active_trial)?;
+    let mut loaded = loader.finish(file_version, active_trial).map_err(explain)?;
     // Ledger F49: each NaN or infinity read is stored as its field's "not set" value.
     if !options.compat.nonfinite_values_kept {
         let lines = crate::finite::clear_non_finite(&mut loaded.project);
@@ -594,6 +646,12 @@ struct Files {
     /// Ledger F49: data rows are read with [`stream_values_nonfinite`] (the default mode)
     /// rather than as `in >> double` reads them (XMALab 3).
     nonfinite: bool,
+    /// Ledger F86: the entries with a `?` in their name, by normalised name; `None` where
+    /// two entries have the name. An entry found by its real name is taken out. Filled in
+    /// the default mode only.
+    question_marks: BTreeMap<String, Option<usize>>,
+    /// The entries found under a `?` name: the name stored and the real one.
+    restored: Vec<(String, String)>,
 }
 
 /// Normalises a path as the C++ file system calls see `basedir + separator + path`.
@@ -616,6 +674,69 @@ fn file_name(path: &str) -> String {
     normalize(path).rsplit('/').next().unwrap_or("").to_owned()
 }
 
+/// The names under which a save that has only code page 866 stores `name` (ledger F86): each
+/// letter that lacks there is a `?`, or a `?` for each of its UTF-16 units. XMALab 3 writes
+/// the first where Qt's codecs come from ICU, as in its Linux build (tried with its
+/// libraries), and so did this program; Qt without ICU writes the second
+/// (`QSimpleTextCodec::convertFromUnicode`). They differ for the characters outside the
+/// Basic Multilingual Plane.
+fn question_mark_names(name: &str) -> [String; 2] {
+    let stored = |width: fn(char) -> usize| {
+        let mut out = String::with_capacity(name.len());
+        for c in name.chars() {
+            if cp866_holds(c.encode_utf8(&mut [0; 4])) {
+                out.push(c);
+            } else {
+                out.extend(std::iter::repeat_n('?', width(c)));
+            }
+        }
+        out
+    };
+    [stored(|_| 1), stored(char::len_utf16)]
+}
+
+/// Ledger F86: two trials, or two cameras, whose names were stored as one name with `?` for
+/// the letters lost, so that the archive holds two files of each name and [`Files::find`]
+/// takes neither. A sentence for the user, about the first such pair.
+fn names_lost_together(files: &Files, tokens: &[Token]) -> Option<String> {
+    // The files of which there are two; of the lists of videos, the cameras' names.
+    let twice = || files.question_marks.iter().filter(|(_, e)| e.is_none());
+    twice().next()?;
+    let lists: HashSet<&str> = twice()
+        .filter_map(|(n, _)| {
+            n.rsplit('/')
+                .next()?
+                .strip_suffix("_filenames_absolute.txt")
+        })
+        .collect();
+    for (element, what) in [("Trial", "trials"), ("Camera", "cameras")] {
+        let mut seen: HashMap<(usize, String), &str> = HashMap::new();
+        for t in tokens.iter().filter(|t| t.is_start(element)) {
+            let name = t.attr("Name");
+            let stored_names = question_mark_names(&normalize(name));
+            for (form, stored) in stored_names.into_iter().enumerate() {
+                let Some(&other) = seen.get(&(form, stored.clone())) else {
+                    seen.insert((form, stored), name);
+                    continue;
+                };
+                let twice = files.holds_two_of_a_name(&stored)
+                    || (element == "Camera" && lists.contains(stored.as_str()));
+                if twice && normalize(other) != normalize(name) {
+                    return Some(format!(
+                        "the {what} '{other}' and '{name}' were saved under one name, \
+                         '{stored}', by a program that could not store some of their letters, \
+                         and which file is whose cannot be told. The files of both are still \
+                         in the file. To get them, rename a copy of it to end in .zip and \
+                         unpack it with a program that keeps two files of one name (7-Zip: \
+                         Auto Rename): they have '{stored}' in their path"
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
 impl Files {
     /// Ported from ui/ProjectFileIO.cpp, ProjectFileIO::unzipFromFileToFolder.
     fn open(bytes: &[u8]) -> Result<Self, ReadError> {
@@ -629,6 +750,8 @@ impl Files {
             comment: archive.comment().to_vec(),
             missing: Vec::new(),
             nonfinite: false,
+            question_marks: BTreeMap::new(),
+            restored: Vec::new(),
         };
         for (i, entry) in archive.entries().enumerate() {
             let name = entry.decoded_name();
@@ -649,9 +772,63 @@ impl Files {
         Ok(files)
     }
 
+    /// Ledger F86: lists the entries whose names may have lost letters, for [`Files::find`].
+    fn index_question_marks(&mut self) {
+        for (i, (entry, name)) in self.entries.iter().zip(&self.names).enumerate() {
+            if name.contains('?') && !entry.is_dir() {
+                self.question_marks
+                    .entry(normalize(name))
+                    .and_modify(|e| *e = None)
+                    .or_insert(Some(i));
+            }
+        }
+    }
+
+    /// The entry of the file `name` (normalised). When there is none, the one entry that has
+    /// one of its [`question_mark_names`]. Where two entries come into question it is not
+    /// known which is the file, and neither is taken ([`names_lost_together`] tells the
+    /// user).
+    fn find(&self, name: &str) -> Option<usize> {
+        if let Some(&i) = self.index.get(name) {
+            return Some(i);
+        }
+        if self.question_marks.is_empty() {
+            return None;
+        }
+        let [one, two] = question_mark_names(name).map(|n| self.question_marks.get(&n).copied());
+        match (one, two) {
+            (Some(a), Some(b)) if a != b => None,
+            (Some(a), _) | (None, Some(a)) => a,
+            (None, None) => None,
+        }
+    }
+
+    /// Whether the folder `stored` has files of which two entries have the name.
+    fn holds_two_of_a_name(&self, stored: &str) -> bool {
+        let folder = format!("{stored}/");
+        self.question_marks
+            .range(folder.clone()..)
+            .take_while(|(name, _)| name.starts_with(&folder))
+            .any(|(_, entry)| entry.is_none())
+    }
+
+    /// [`Files::find`], after which an entry found under a `?` name has its real name, for
+    /// this file only and in what the project carries to the next save.
+    fn find_and_restore(&mut self, path: &str) -> Option<usize> {
+        let name = normalize(path);
+        let i = self.find(&name)?;
+        if !self.index.contains_key(&name) {
+            self.question_marks.remove(&normalize(&self.names[i]));
+            self.index.insert(name.clone(), i);
+            let stored = std::mem::replace(&mut self.names[i], name.clone());
+            self.restored.push((stored, name));
+        }
+        Some(i)
+    }
+
     /// The data of a file the model will hold; marks it as consumed.
     fn take(&mut self, path: &str) -> Option<Vec<u8>> {
-        let i = *self.index.get(&normalize(path))?;
+        let i = self.find_and_restore(path)?;
         self.used[i] = true;
         Some(self.data[i].clone())
     }
@@ -669,11 +846,15 @@ impl Files {
         }
     }
 
-    /// The data of a file that stays an attachment (an image).
+    /// The data of a file, which stays as it is.
     fn peek(&self, path: &str) -> Option<&[u8]> {
-        self.index
-            .get(&normalize(path))
-            .map(|&i| self.data[i].as_slice())
+        self.find(&normalize(path)).map(|i| self.data[i].as_slice())
+    }
+
+    /// The data of an image, which stays an attachment.
+    fn image(&mut self, path: &str) -> Option<&[u8]> {
+        let i = self.find_and_restore(path)?;
+        Some(self.data[i].as_slice())
     }
 
     /// `loadProject`'s test for an XMA Portal archive: the first directory (by name)
@@ -962,6 +1143,18 @@ struct Loader<'a, 'o> {
     warnings: Vec<String>,
     /// A checkerboard's `InvertedAxis` attribute was read (ledger F73).
     checkerboard_axis_stored: bool,
+    /// The trials whose name another trial of the file has ([`Loader::repeated_trials`]), by
+    /// the index of the start tag.
+    repeated: HashMap<usize, RepeatedTrial>,
+}
+
+/// Ledger F89: a trial whose name another trial of the file has.
+struct RepeatedTrial {
+    /// The name it gets: its own for the first of them, a free one for the others.
+    name: String,
+    /// A later trial was saved to the same files, so those hold the later trial's data: the
+    /// warning that says so.
+    files_replaced: Option<String>,
 }
 
 const XML: &str = "project.xml";
@@ -1254,7 +1447,7 @@ impl Loader<'_, '_> {
         let tokens = self.tokens;
         let t = &tokens[start];
         let path = t.attr("Filename");
-        images.grid = Some(image_size(self.files.peek(path)));
+        images.grid = Some(image_size(self.files.image(path)));
         let mut grid = UndistortionGrid {
             image_filename: file_name(path),
             computed: qt_to_int(t.attr("isComputed")) != 0,
@@ -1326,7 +1519,7 @@ impl Loader<'_, '_> {
         } else if !text.is_empty() {
             cam.calibration_images
                 .push(CalibrationImage::new(file_name(text)));
-            images.calibration.push(image_size(self.files.peek(text)));
+            images.calibration.push(image_size(self.files.image(text)));
             cam.calibration_images.len() - 1
         } else {
             let frame = qt_to_int(t.attr("Frame"));
@@ -1527,23 +1720,191 @@ impl Loader<'_, '_> {
         Ok(())
     }
 
+    /// Ledger F89 (not in the C++): the trials of the file that share a name, so that they
+    /// were saved to the same files. The second of a name "Trial 1" gets the name
+    /// "Trial 1 (2)", or the next number no trial has.
+    fn repeated_trials(&mut self) -> HashMap<usize, RepeatedTrial> {
+        let tokens = self.tokens;
+        // Start tag, name, and the folder the name stands for.
+        let mut trials: Vec<(usize, &str, String)> = Vec::new();
+        let mut i = 0;
+        while i < tokens.len() {
+            if tokens[i].is_start("Trial") {
+                let name = tokens[i].attr("Name");
+                trials.push((i, name, normalize(name)));
+                i = trial_elements(tokens, i).1;
+            }
+            i += 1;
+        }
+        // The last trial of each folder.
+        let last: HashMap<String, usize> = trials.iter().map(|(i, _, f)| (f.clone(), *i)).collect();
+        // The Default trial keeps its name, by which XMALab knows it (ledger F93).
+        trials.sort_by_key(|(i, _, _)| !self.is_default_trial(&tokens[*i]));
+        let mut taken: HashSet<String> = trials.iter().map(|(_, _, f)| f.clone()).collect();
+        // The next number to try for each name; a folder not in here has no trial yet.
+        let mut next: HashMap<&str, usize> = HashMap::new();
+        let mut names: HashMap<usize, String> = HashMap::new();
+        for (start, name, folder) in &trials {
+            let mut new_name = (*name).to_owned();
+            if let Some(n) = next.get_mut(folder.as_str()) {
+                while !taken.insert(normalize(&new_name)) {
+                    new_name = format!("{name} ({n})");
+                    *n += 1;
+                }
+            } else {
+                next.insert(folder, 2);
+            }
+            names.insert(*start, new_name);
+        }
+        let mut repeated = HashMap::new();
+        for (start, name, folder) in &trials {
+            let (new_name, last) = (&names[start], last[folder.as_str()]);
+            let files_replaced = (last != *start).then(|| {
+                format!(
+                    "trial '{new_name}': more than one trial of this file has the name '{name}', \
+                     and they were saved to the same files, which hold the points of the last of \
+                     them only, now called '{0}'. '{new_name}' shows the points of '{0}', except \
+                     in markers that only it has",
+                    names[&last]
+                )
+            });
+            if files_replaced.is_some() || new_name != name {
+                repeated.insert(
+                    *start,
+                    RepeatedTrial {
+                        name: new_name.clone(),
+                        files_replaced,
+                    },
+                );
+            }
+        }
+        repeated
+    }
+
+    /// Ledger F89: the lists of markers and rigid bodies in the trial folder `folder` are
+    /// those of a later trial of the same name. Where this trial (`elements`) has more
+    /// markers or bodies, adds them, with the descriptions its elements give, so that the
+    /// marker files the later trial did not replace are read; which markers such a body had
+    /// is lost. Returns the lists replaced (entry and data), to be put back for the later
+    /// trial.
+    fn complete_lists(&mut self, folder: &str, elements: &[TrialElement]) -> Vec<(usize, Vec<u8>)> {
+        let mut replaced = Vec::new();
+        for (file, body) in [("MarkerDescription.txt", false), ("RigidBodies.txt", true)] {
+            let Some(entry) = self.files.find_and_restore(&format!("{folder}data/{file}")) else {
+                continue;
+            };
+            let descriptions: HashMap<&str, &str> = elements
+                .iter()
+                .filter_map(|e| match e {
+                    TrialElement::Marker(i) if !body => Some(&self.tokens[*i]),
+                    TrialElement::RigidBody { start, .. } if body => Some(&self.tokens[*start]),
+                    _ => None,
+                })
+                .map(|t| (t.attr("ID"), t.attr("Description")))
+                .collect();
+            let mut data = self.files.data[entry].clone();
+            let n = count_lines(&data, |l| !body || !l.is_empty());
+            if !data.is_empty() && !data.ends_with(b"\n") {
+                data.push(b'\n');
+            }
+            for k in n.. {
+                let Some(d) = descriptions.get(k.to_string().as_str()) else {
+                    break;
+                };
+                data.extend_from_slice(d.replace(['\n', '\r'], " ").as_bytes());
+                data.extend_from_slice(if body { b"[]\n" } else { b"\n" });
+            }
+            replaced.push((entry, std::mem::replace(&mut self.files.data[entry], data)));
+        }
+        replaced
+    }
+
+    /// Whether the `<Trial>` tag `t` is the Default trial's. XMALab goes by the name alone;
+    /// the attribute `Default` tells it from a trial the user named so (ledger F93). XMALab
+    /// has written the attribute for every trial since the change that brought Default trials
+    /// (November 2016), so a file without it has none.
+    fn is_default_trial(&self, t: &Token) -> bool {
+        t.attr("Name") == "Default"
+            && (self.options.compat.trial_named_default_accepted
+                || qt_to_int(t.attr("Default")) != 0)
+    }
+
+    /// Ledger F91: the frames of a trial by the rows of its longest marker file, which has
+    /// one for each frame; 0 without such a file, and when a trial of that many frames would
+    /// be refused as too large.
+    fn marker_rows(
+        &self,
+        start: usize,
+        name: &str,
+        folder: &str,
+        n_cameras: usize,
+        elements: &[TrialElement],
+    ) -> usize {
+        let rows = elements
+            .iter()
+            .filter_map(|e| match e {
+                TrialElement::Marker(i) => {
+                    self.files.peek(self.tokens[*i].attr("FilenamePoints2D"))
+                }
+                _ => None,
+            })
+            .map(|data| marker_2d_length(data, self.files.nonfinite, n_cameras, 0))
+            .max()
+            .unwrap_or(0);
+        match self.check_trial_size(start, name, folder, rows, n_cameras, elements) {
+            Ok(_) => rows,
+            Err(_) => 0,
+        }
+    }
+
     /// One `<Trial>` element. Returns the index of its end tag.
     fn read_trial(&mut self, start: usize) -> Result<usize, ReadError> {
         let tokens = self.tokens;
         let t = &tokens[start];
-        let name = t.attr("Name").to_owned();
+        let mut name = t.attr("Name").to_owned();
         let folder = format!("{name}/");
         let n_cameras = self.project.cameras.len();
+        let (elements, end) = trial_elements(tokens, start);
+        // What is said about this trial from here on.
+        let (n_warnings, n_missing) = (self.warnings.len(), self.files.missing.len());
+        let mut replaced_lists = Vec::new();
+        if let Some(r) = self.repeated.remove(&start) {
+            name = r.name;
+            if let Some(warning) = r.files_replaced {
+                self.warnings.push(warning);
+                replaced_lists = self.complete_lists(&folder, &elements);
+            }
+        }
+        let nb = t.attr("nbImages");
+        let speed = t.attr("recordingSpeed");
+        // Ledger F91: a count of 0 was written when it was not known, and so was the speed
+        // beside it.
+        let zero_is_a_count = self.options.compat.frame_count_from_stored_path_only;
+        let n_known = !nb.is_empty() && (zero_is_a_count || qt_to_int(nb) != 0);
+        let speed_known =
+            !speed.is_empty() && (n_known || zero_is_a_count || qt_to_double(speed) != 0.0);
         let mut source = TrialSource {
-            n_frames_from_file: !t.attr("nbImages").is_empty(),
-            recording_speed_from_file: !t.attr("recordingSpeed").is_empty(),
+            n_frames_from_file: n_known,
+            recording_speed_from_file: speed_known,
+            frames_unconfirmed: false,
+            imported_from: None,
             markers_without_element: Vec::new(),
         };
-        let mut trial = if name == "Default" {
+        let mut trial = if self.is_default_trial(t) {
             // Ported from core/Trial.cpp, Trial::Trial().
-            Trial::default_trial()
+            let mut trial = Trial::default_trial();
+            trial.name.clone_from(&name);
+            trial
         } else {
-            self.construct_trial(&name, &folder, &source)?
+            let n_frames = if n_known {
+                usize::try_from(qt_to_int(nb)).unwrap_or(0)
+            } else if zero_is_a_count || self.options.video_info.is_none() {
+                0
+            } else {
+                self.marker_rows(start, &name, &folder, n_cameras, &elements)
+            };
+            let end_frame = usize::try_from(qt_to_int(t.attr("endFrame"))).unwrap_or(0);
+            self.construct_trial(&name, &folder, &mut source, n_frames, end_frame)?
         };
         let constructed_default = trial.is_default;
         if constructed_default {
@@ -1562,8 +1923,7 @@ impl Loader<'_, '_> {
         } else {
             self.non_negative(start, reference, "referenceCalibration")?
         };
-        let speed = t.attr("recordingSpeed");
-        if !speed.is_empty() {
+        if speed_known {
             trial.recording_speed = qt_to_double(speed);
         }
         let cutoff = t.attr("cutOffFrequency");
@@ -1574,12 +1934,10 @@ impl Loader<'_, '_> {
         if !interp.is_empty() {
             trial.interpolate_3d = qt_to_int(interp) != 0;
         }
-        let nb = t.attr("nbImages");
-        if !nb.is_empty() && !constructed_default {
+        if n_known && !constructed_default {
             // Trial::setNbImagesFromConfig does nothing for the default trial.
             trial.n_frames = self.non_negative(start, qt_to_int(nb), "nbImages")?;
         }
-        let (elements, end) = trial_elements(tokens, start);
         let (planned, planned_exact) =
             self.check_trial_size(start, &name, &folder, trial.n_frames, n_cameras, &elements)?;
 
@@ -1597,6 +1955,9 @@ impl Loader<'_, '_> {
             &mut markers,
             trial.n_frames,
         )?;
+        for (entry, data) in replaced_lists {
+            self.files.data[entry] = data;
+        }
 
         let meta = t.attr("MetaData");
         if !meta.is_empty() {
@@ -1606,7 +1967,7 @@ impl Loader<'_, '_> {
             }
         }
         let is_default = t.attr("Default");
-        if !is_default.is_empty() {
+        if !is_default.is_empty() && self.options.compat.trial_named_default_accepted {
             trial.is_default = qt_to_int(is_default) != 0;
         }
         let from_default = t.attr("FromDefault");
@@ -1633,6 +1994,17 @@ impl Loader<'_, '_> {
                 TrialElement::Marker(i) => self.read_marker(*i, &mut raw)?,
                 TrialElement::RigidBody { start, dummies } => {
                     self.read_rigid_body(*start, dummies, &mut raw)?;
+                }
+            }
+        }
+        if self.options.compat != CppCompat::XMALAB3 {
+            let mut missing = self.files.missing.split_off(n_missing);
+            missing.dedup();
+            (self.warnings).extend(missing.iter().map(|m| not_in_the_archive(m)));
+            let about = about_trial(&raw.trial.name);
+            for w in &mut self.warnings[n_warnings..] {
+                if !w.starts_with(&about) {
+                    *w = format!("{about}: {w}");
                 }
             }
         }
@@ -1947,11 +2319,21 @@ impl Loader<'_, '_> {
     /// Ported from core/Trial.cpp, Trial::Trial(QString trialname, QString folder): the
     /// video file lists and, where the file lacks them, frame count and rate from the first
     /// camera's video.
+    ///
+    /// `n_frames`: the trial's frames as the file or its marker files give them, 0 when
+    /// neither does. By default a video found elsewhere is believed only when it has that
+    /// many, and the rows of the marker files are the count when no video gives it (ledger
+    /// F91). With neither, such a video is used, and believed only when the trial's end frame
+    /// `end_frame` (its last one, unless the user moved it) is the video's last. XMALab does
+    /// both later, in the window (`MainWindow::checkTrialImagePaths`): there a video found by
+    /// its name is always believed.
     fn construct_trial(
         &mut self,
         name: &str,
         folder: &str,
-        source: &TrialSource,
+        source: &mut TrialSource,
+        n_frames: usize,
+        end_frame: usize,
     ) -> Result<Trial, ReadError> {
         let mut trial = Trial::default_trial();
         trial.name = name.to_owned();
@@ -1991,26 +2373,68 @@ impl Loader<'_, '_> {
         // Trial::setNbImages and the video readers: an image sequence has one frame per
         // file and no rate; a video file reports both when it opens. No file: nothing
         // (the project file's values apply).
+        let counted = !source.n_frames_from_file && n_frames > 0;
+        let rows = if counted {
+            format!(
+                "; the {n_frames} rows of its marker files are taken as its frames{}",
+                if source.recording_speed_from_file {
+                    ""
+                } else {
+                    ", and its recording speed is not known (0 used)"
+                }
+            )
+        } else {
+            " (0 used)".to_owned()
+        };
         let (n, fps) = if first.filenames.is_empty() {
-            (0, 0.0)
+            if counted {
+                self.warnings.push(format!(
+                    "trial '{name}': the file stores neither the frame count nor a video{rows}"
+                ));
+            }
+            (n_frames, 0.0)
         } else if first.filenames.len() > 1 || !is_video_file(&first.filenames[0]) {
-            (first.filenames.len() as i32, 0.0)
+            (first.filenames.len(), 0.0)
         } else if source.n_frames_from_file && source.recording_speed_from_file {
             (0, 0.0)
         } else {
-            match self.options.video_info.and_then(|f| f(first)) {
-                Some(info) => (info.n_frames, info.fps),
+            let length = |i: &VideoInfo| usize::try_from(i.n_frames).unwrap_or(0);
+            let stored = self.options.video_info.and_then(|f| f(first));
+            let found = match stored {
+                Some(_) => None,
+                None => self.options.find_video.and_then(|f| f(first)),
+            };
+            let other = found.filter(|i| n_frames > 0 && length(i) != n_frames);
+            if let Some(i) = found.filter(|i| n_frames == 0 && length(i) != end_frame) {
+                source.frames_unconfirmed = true;
+                self.warnings.push(format!(
+                    "trial '{name}': the file does not store the frame count; it is read from {}, which was not found. The {} frames used are those of the file of that name found beside the project, which may be another trial's; a save does not store them",
+                    first.filenames[0],
+                    i.n_frames
+                ));
+            }
+            match stored.or(found).filter(|_| other.is_none()) {
+                Some(info) => (length(&info), info.fps),
                 None => {
+                    let problem = other.map_or_else(
+                        || "could not be opened".to_owned(),
+                        |i| {
+                            format!(
+                                "was not found; the file of that name found beside the project has {} frames, not {n_frames}, and may be another trial's",
+                                i.n_frames
+                            )
+                        },
+                    );
                     self.warnings.push(format!(
-                        "trial '{name}': the file does not store {}; it is read from {}, which could not be opened (0 used)",
+                        "trial '{name}': the file does not store {}; it is read from {}, which {problem}{rows}",
                         if source.n_frames_from_file { "the recording speed" } else { "the frame count" },
                         first.filenames[0]
                     ));
-                    (-1, 0.0)
+                    (n_frames, 0.0)
                 }
             }
         };
-        trial.n_frames = usize::try_from(n).unwrap_or(0);
+        trial.n_frames = n;
         trial.recording_speed = fps;
         trial.start_frame = 1;
         trial.end_frame = trial.n_frames;
@@ -2075,8 +2499,19 @@ impl Loader<'_, '_> {
                 continue;
             }
             let mut body = RigidBody::new(n_frames);
-            let open = line.iter().position(|&b| b == b'[');
-            let close = line.iter().position(|&b| b == b']');
+            // The C++ takes the first brackets of the line. Fixed (ledger F87): the last,
+            // since the list has none and the description before it can.
+            let (open, close) = if self.options.compat == CppCompat::XMALAB3 {
+                (
+                    line.iter().position(|&b| b == b'['),
+                    line.iter().position(|&b| b == b']'),
+                )
+            } else {
+                (
+                    line.iter().rposition(|&b| b == b'['),
+                    line.iter().rposition(|&b| b == b']'),
+                )
+            };
             body.description = qstring(&line[..open.unwrap_or(line.len())]);
             // `line.substr(line.find('[') + 1, line.find(']') - 1)`, with npos arithmetic.
             let from = open.map_or(0, |p| p + 1);
@@ -2561,12 +2996,18 @@ impl Loader<'_, '_> {
             _ => n.saturating_sub(1),
         };
 
+        if let Some((stored, name)) = self.files.restored.first() {
+            self.warnings.push(format!(
+                "letters were lost from file names in this project when it was saved ({} in all, \
+                 for example '{stored}' for '{name}'); the files were found, and the next save \
+                 stores their names whole",
+                self.files.restored.len()
+            ));
+        }
         let mut missing = std::mem::take(&mut self.files.missing);
         missing.dedup();
         for m in missing {
-            self.warnings.push(format!(
-                "'{m}' is referenced but not in the archive; read as empty"
-            ));
+            self.warnings.push(not_in_the_archive(&m));
         }
         let Files {
             entries,
@@ -2601,6 +3042,16 @@ impl Loader<'_, '_> {
 // ---------------------------------------------------------------------------------------
 // Helpers shared by the element readers
 
+/// How a warning about the trial `name` starts ([`LoadedProject::warnings`]).
+#[must_use]
+pub fn about_trial(name: &str) -> String {
+    format!("trial '{name}'")
+}
+
+/// The warning for a file that `project.xml` names.
+fn not_in_the_archive(name: &str) -> String {
+    format!("'{name}' is referenced but not in the archive; read as empty")
+}
 /// `QTextStream::readLine` until null: lines without their terminators.
 fn text_lines(text: &str) -> Vec<String> {
     lines(text.as_bytes()).into_iter().map(qstring).collect()

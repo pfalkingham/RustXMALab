@@ -95,6 +95,12 @@ pub(super) fn set_properties(
     let update_filter = speed.is_some() || cutoff.is_some();
     let update = reference.is_some() || p.force_update;
     if speed.is_some() || cutoff.is_some() || reference.is_some() || interpolate.is_some() {
+        // A speed given by hand is known, also when it is 0 (ledger F91).
+        if speed.is_some()
+            && (doc.extras.trial_sources.get(trial)).is_some_and(|s| !s.recording_speed_from_file)
+        {
+            doc.extras_mut().trial_sources[trial].recording_speed_from_file = true;
+        }
         let t = trial_mut(doc, trial);
         if let Some(v) = speed {
             t.recording_speed = v;

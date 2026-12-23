@@ -15,6 +15,7 @@ use xma_vision::cmath::pow;
 
 use super::{ExportError, ExportFile, check_half_open, check_trial, g};
 use crate::cfmt::push_g17;
+use crate::cparse::csv_label;
 
 /// The distances between two markers over the frames `from..to` where both have a 3D point
 /// (`status3D > UNDEFINED`), in frame order.
@@ -55,9 +56,10 @@ pub fn marker_distance_stats(a: &Marker, b: &Marker, from: usize, to: usize) -> 
     (mean, sd)
 }
 
-/// `Marker <i+1> <description>`.
-fn label(trial: &Trial, i: usize) -> String {
-    format!("Marker {} {}", i + 1, trial.markers[i].description)
+/// `Marker <i+1> <description>`, quoted where needed ([`csv_label`]).
+fn label(trial: &Trial, i: usize, compat: CppCompat) -> String {
+    let text = format!("Marker {} {}", i + 1, trial.markers[i].description);
+    csv_label(&text, compat.export_details).into_owned()
 }
 
 /// [`marker_distance_stats`] of every ordered marker pair over `from..to`, each computed
@@ -105,16 +107,23 @@ impl<'t> PairStats<'t> {
 }
 
 /// One `Mean` or `SD` table over the markers `idx`: a title line, then one line per marker.
-fn table(out: &mut String, stats: &mut PairStats<'_>, idx: &[usize], title: &str, sd: bool) {
+fn table(
+    out: &mut String,
+    stats: &mut PairStats<'_>,
+    idx: &[usize],
+    title: &str,
+    sd: bool,
+    compat: CppCompat,
+) {
     let trial = stats.trial;
-    out.push_str(title);
+    out.push_str(&csv_label(title, compat.export_details));
     for &i in idx {
         out.push(',');
-        out.push_str(&label(trial, i));
+        out.push_str(&label(trial, i, compat));
     }
     out.push('\n');
     for &i in idx {
-        out.push_str(&label(trial, i));
+        out.push_str(&label(trial, i, compat));
         out.push(',');
         for (k, &j) in idx.iter().enumerate() {
             let (mean, s) = stats.get(i, j);
@@ -132,7 +141,8 @@ fn table(out: &mut String, stats: &mut PairStats<'_>, idx: &[usize], title: &str
 /// Ported from core/Trial.cpp, Trial::saveMarkerToMarkerDistances: the `Mean` table of every
 /// marker, an empty line, the `SD` table; then for each rigid body two empty lines,
 /// `<description> Mean` and the table of its markers, an empty line, `<description> SD` and
-/// its table. An empty description gives a title starting with a space (` Mean`).
+/// its table. An empty description gives a title starting with a space (` Mean`). The
+/// default mode's labels ([`marker_to_marker_distances_with`] with [`CppCompat::FIXED`]).
 ///
 /// # Errors
 /// When `to` is past the trial, or the trial's markers or bodies hold fewer frames than it
@@ -142,21 +152,35 @@ pub fn marker_to_marker_distances(
     from: usize,
     to: usize,
 ) -> Result<String, ExportError> {
+    marker_to_marker_distances_with(trial, from, to, CppCompat::FIXED)
+}
+
+/// [`marker_to_marker_distances`] in a mode: XMALab 3 (`compat.export_details`) writes a name
+/// with a comma, a quote or a line break as it is; fixed (ledger F96), it is quoted.
+///
+/// # Errors
+/// As [`marker_to_marker_distances`].
+pub fn marker_to_marker_distances_with(
+    trial: &Trial,
+    from: usize,
+    to: usize,
+    compat: CppCompat,
+) -> Result<String, ExportError> {
     check_input(trial, from, to)?;
     let mut out = String::new();
     let mut stats = PairStats::new(trial, from, to);
     let all: Vec<usize> = (0..trial.markers.len()).collect();
-    table(&mut out, &mut stats, &all, "Mean", false);
+    table(&mut out, &mut stats, &all, "Mean", false, compat);
     out.push('\n');
-    table(&mut out, &mut stats, &all, "SD", true);
+    table(&mut out, &mut stats, &all, "SD", true, compat);
     for body in &trial.rigid_bodies {
         out.push_str("\n\n");
         let idx = &body.marker_indices;
         let mean_title = format!("{} Mean", body.description);
-        table(&mut out, &mut stats, idx, &mean_title, false);
+        table(&mut out, &mut stats, idx, &mean_title, false, compat);
         out.push('\n');
         let sd_title = format!("{} SD", body.description);
-        table(&mut out, &mut stats, idx, &sd_title, true);
+        table(&mut out, &mut stats, idx, &sd_title, true, compat);
     }
     Ok(out)
 }
@@ -384,7 +408,8 @@ pub fn marker_reprojection_error(
 /// (`description,frames tracked,marker-to-marker SD,mean 3D error,mean filtered 3D error`),
 /// two empty lines, a header, one line per marker (`description,frames tracked,mean
 /// reprojection error,SD`). XMALab 3 writes descriptions as stored, even when empty (ledger
-/// F25); fixed, an empty one is replaced by the export name (`RigidBody%03d`, `marker%03d`).
+/// F25); fixed, an empty one is replaced by the export name (`RigidBody%03d`, `marker%03d`),
+/// and one with a comma, a quote or a line break is quoted (ledger F96).
 /// The frames-tracked counts ignore the range. `compat` also selects ledger A24, A25 and A58
 /// ([`body_frames_tracked`], [`marker_reprojection_error`], [`body_marker_to_marker_sd`]).
 ///
@@ -412,7 +437,7 @@ pub fn precision_info(
         );
         out.push_str(&format!(
             "{},{},{},{},{}\n",
-            name,
+            csv_label(&name, compat.export_details),
             body_frames_tracked(rb, compat.frames_tracked_all),
             g(average_sd),
             g(val1),
@@ -430,7 +455,7 @@ pub fn precision_info(
         );
         out.push_str(&format!(
             "{},{},{},{}\n",
-            name,
+            csv_label(&name, compat.export_details),
             marker_frames_tracked(m),
             g(val),
             g(sd)
@@ -464,7 +489,7 @@ pub fn project_save_files(
         ),
         ExportFile::new(
             format!("MarkerDistances_{}.txt", trial.name),
-            marker_to_marker_distances(trial, 0, n)?,
+            marker_to_marker_distances_with(trial, 0, n, compat)?,
         ),
     ])
 }

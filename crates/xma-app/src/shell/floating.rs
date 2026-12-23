@@ -117,6 +117,23 @@ pub fn viewport_id(p: PanelId, generation: u64) -> ViewportId {
     }
 }
 
+/// Where [`show_windows`] notes the floating panels' windows for [`shift_held`].
+fn windows_note() -> egui::Id {
+    egui::Id::unique("xma floating windows")
+}
+
+/// Whether Shift is held in any window of the program that takes the frame keys: the main
+/// one and the floating panels'. The operating system tells only the window that has the
+/// keyboard. (egui forgets a window's modifiers when it loses the keyboard, and a window
+/// that is closed is not asked, so none stays held.)
+#[must_use]
+pub fn shift_held(ctx: &egui::Context) -> bool {
+    let floating: Vec<ViewportId> = ctx.data(|d| d.get_temp(windows_note())).unwrap_or_default();
+    std::iter::once(ViewportId::ROOT)
+        .chain(floating)
+        .any(|w| ctx.input_for(w, |i| i.modifiers.shift))
+}
+
 /// Draws every shown floating panel in its own window.
 pub(super) fn show_windows(
     shell: &mut Shell,
@@ -129,6 +146,13 @@ pub(super) fn show_windows(
         .into_iter()
         .filter(|p| shell.is_shown(*p) && shell.floating.contains_key(p))
         .collect();
+    // Drawn inside the main window they share its input.
+    let windows: Vec<ViewportId> = floating
+        .iter()
+        .filter(|_| !embedded)
+        .map(|p| viewport_id(*p, shell.float.generation))
+        .collect();
+    ctx.data_mut(|d| d.insert_temp(windows_note(), windows));
     // A window (re)appearing, for example after a workspace change, opens at its last
     // geometry.
     for p in &floating {
@@ -182,6 +206,10 @@ pub(super) fn show_windows(
                 let vctx = ui.ctx().clone();
                 // This viewport's share of `qt::combo_wheel`'s frame hook.
                 crate::qt::combo_wheel_begin_frame(&vctx);
+                // Drawn inside the main window, it shares that window's note.
+                if !embedded {
+                    crate::widgets::popups::begin_frame(&vctx);
+                }
                 // The frame arrows pressed while this window has the keyboard. (Drawn
                 // inside the main window, its keys are the main window's, taken already.)
                 if shortcuts && !embedded {

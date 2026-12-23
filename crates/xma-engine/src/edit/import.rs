@@ -6,19 +6,24 @@
 //! malformed file leaves the project as it was. What is recomputed follows the mode
 //! ([`super::body_ops`]).
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use xma_io::cparse::{lines, qstring, qt_to_double, qt_to_int, split_commas};
+use xma_io::cparse::{
+    Cell, CsvRecord, CsvRecords, lines, qstring, qt_to_double, qt_to_int, split_commas,
+};
 use xma_model::{MarkerStatus, Point2, SETTING_NAMES, SettingsPatch, Trial};
 
 use super::body_ops::{
-    add_marker, add_point_idx, add_rigid_body, capped_penalty, check_trial, clear_point_idx,
-    copy_data, cpp_recompute, keeping_bodies_current, outcome, read_file, read_reference_lines,
-    reference_entry, remove_marker, remove_rigid_body, reset_references,
+    add_marker, add_point_idx, add_rigid_body, capped_penalty, cell_refusal, check_coordinates,
+    check_trial, clear_point_idx, columns_hint, copy_data, count, cpp_recompute, filled,
+    keeping_bodies_current, outcome, quoted_cell, read_file, read_reference_lines, reference_entry,
+    remove_marker, remove_rigid_body, reset_references, separator_hint,
     set_reference_marker_references, trial_mut,
 };
 use super::{EditError, EditOutcome, EditResult, Import2dOptions};
+use crate::create::{DEFAULT_TRIAL_NAME, free_the_default_name, free_trial_name};
 use crate::document::{Document, OpenOptions, read_project, reset_references_at_load};
 use crate::markers::{update_marker_frame, update_mean_size};
 
@@ -50,9 +55,6 @@ pub(crate) struct Points2dFile {
     pub rows: usize,
     /// Cells the file lacks (a row shorter than the first line).
     pub missing_fields: usize,
-    /// The first line (1-based) with a point whose coordinate is NaN or infinite (`nan`,
-    /// `inf`: `QString::toDouble` reads them; "NaN" itself marks a missing point).
-    pub non_finite_line: Option<usize>,
 }
 
 /// True when a field holds a point coordinate: not containing "NaN" and, unless
@@ -70,7 +72,8 @@ fn present(field: Option<&str>, empty_is_zero: bool) -> Option<f64> {
 /// field `i * 2 * cameras + offset` is marker `i`'s name, with "_cam1_X" removed and spaces
 /// trimmed; every other line is one frame from 0, with x and y of marker `i` in camera `j`
 /// at fields `i * 2 * cameras + 2 j + offset` and the next; a pair is missing when either
-/// field contains "NaN".
+/// field contains "NaN". For the XMALab 3 mode; the default mode reads the file with
+/// [`read_points_2d`].
 ///
 /// Ported from core/Trial.cpp, Trial::load2dPoints (`:1917-2016`), with D17 fixed: a field
 /// past the end of a short line (an out-of-range read in the C++) is missing, and, unless
@@ -87,7 +90,7 @@ pub(crate) fn parse_points_2d(
     let mut out = Points2dFile::default();
     let mut first = true;
     let mut read_header = header;
-    for (index, line) in lines(data).into_iter().enumerate() {
+    for line in lines(data) {
         if line.is_empty() {
             continue;
         }
@@ -123,9 +126,6 @@ pub(crate) fn parse_points_2d(
                 ) else {
                     continue;
                 };
-                if !(x.is_finite() && y.is_finite()) && out.non_finite_line.is_none() {
-                    out.non_finite_line = Some(index + 1);
-                }
                 out.points.push(FilePoint {
                     marker,
                     camera,
@@ -138,6 +138,257 @@ pub(crate) fn parse_points_2d(
         out.rows += 1;
     }
     out
+}
+
+/// Reads a 2D points file for the default mode: laid out as [`parse_points_2d`] says, with
+/// quoted fields (ledger F96). The cells are read with [`Cell`] (ledger F94): a point is
+/// missing when either coordinate is. Refused, naming the file and line:
+///
+/// - a cell that is text (F94) or not finite (F52; [`cell_refusal`]);
+/// - columns that do not fit the cameras (F95): no marker results, a column left over in the
+///   first line or a value beyond its columns in a later one (empty cells there are no fault:
+///   a trailing comma), or a header whose names are of other columns ([`check_header`]).
+///
+/// XMALab 3's own header of offset columns, which has no separators (F2), is understood.
+fn read_points_2d(
+    path: &Path,
+    data: &[u8],
+    n_cameras: usize,
+    options: Import2dOptions,
+    empty_is_zero: bool,
+) -> Result<Points2dFile, EditError> {
+    let refuse = |text: String| {
+        EditError::Rejected(format!("{}, {text}; nothing was imported", path.display()))
+    };
+    let offset = if options.offset_columns { n_cameras } else { 0 };
+    let per_marker = 2 * n_cameras;
+    let cameras = format!(
+        "the project's {n_cameras} camera{}",
+        if n_cameras == 1 { "" } else { "s" }
+    );
+    let mut out = Points2dFile::default();
+    // The columns of the offsets and the markers, from the first line; 0 before it.
+    let mut used = 0;
+    for CsvRecord { line, mut fields } in CsvRecords::new(data) {
+        if matches!(fields.as_slice(), [f] if f.is_empty()) {
+            continue;
+        }
+        let first = used == 0;
+        let header = first && options.header;
+        if header && offset > 0 {
+            separate_offset_header(&mut fields, n_cameras);
+        }
+        if first {
+            out.n_markers = fields.len().saturating_sub(offset) / per_marker;
+            used = offset + out.n_markers * per_marker;
+        }
+        if header && out.n_markers > 0 {
+            check_header(&fields[offset..used], n_cameras)
+                .map_err(|(k, e)| refuse(format!("line {line}, column {}: {e}", offset + k + 1)))?;
+        }
+        let beyond = (used..fields.len()).find(|&k| !fields[k].trim().is_empty());
+        if first && (out.n_markers == 0 || beyond.is_some()) {
+            let n = fields.len();
+            let left = match out.n_markers {
+                0 => String::new(),
+                _ => format!(", with {} left over", n - used),
+            };
+            let offsets = match offset {
+                0 => String::new(),
+                _ => format!(", after {offset} camera offset columns"),
+            };
+            let advice = match columns_hint(&fields) {
+                "" => {
+                    ". Look for a frame column or camera offset columns, and for a file made \
+                     with another number of cameras"
+                }
+                hint => hint,
+            };
+            return Err(refuse(format!(
+                "line {line}: {n} column{} not fit {cameras}; a marker takes {per_marker} \
+                 (x and y in each camera{offsets}){left}{advice}",
+                if n == 1 { " does" } else { "s do" },
+            )));
+        }
+        if let Some(k) = beyond {
+            return Err(refuse(format!(
+                "line {line}, column {}: a value beyond the {used} columns of the first line{}",
+                k + 1,
+                separator_hint(",")
+            )));
+        }
+        if header {
+            let name = |i: usize| {
+                let field = &fields[offset + i * per_marker];
+                let camera = header_column(field).map_or(1, |c| c.0);
+                let field = field.replace(&format!("_cam{camera}_X"), "");
+                field.trim_matches(' ').to_owned()
+            };
+            out.names = Some((0..out.n_markers).map(name).collect());
+            continue;
+        }
+        let refuse_cell = |k: usize| {
+            let ask = if first {
+                ". Is the first line a header line? Then import the file with a header row"
+            } else {
+                ""
+            };
+            let more = format!("{ask}; nothing was imported");
+            cell_refusal(path, line, k + 1, &fields[k], &more)
+        };
+        // `None` past the end of a short line.
+        let coordinate = |k: usize| -> Result<Option<Cell>, EditError> {
+            let Some(field) = fields.get(k) else {
+                return Ok(None);
+            };
+            if empty_is_zero && field.trim().is_empty() {
+                return Ok(Some(Cell::Number(0.0)));
+            }
+            match Cell::read(field) {
+                Cell::Text => refuse_cell(k).map_or(Ok(None), Err),
+                cell => Ok(Some(cell)),
+            }
+        };
+        for marker in 0..out.n_markers {
+            for camera in 0..n_cameras {
+                let k = offset + marker * per_marker + 2 * camera;
+                match (coordinate(k)?, coordinate(k + 1)?) {
+                    (Some(Cell::Number(x)), Some(Cell::Number(y))) => {
+                        if !(x.is_finite() && y.is_finite())
+                            && let Some(e) = refuse_cell(k).or_else(|| refuse_cell(k + 1))
+                        {
+                            return Err(e);
+                        }
+                        out.points.push(FilePoint {
+                            marker,
+                            camera,
+                            frame: out.rows,
+                            x,
+                            y,
+                        });
+                    }
+                    (Some(_), Some(_)) => {}
+                    _ => out.missing_fields += 1,
+                }
+            }
+        }
+        out.rows += 1;
+    }
+    if used == 0 {
+        return Err(refuse("line 1: the file is empty".to_owned()));
+    }
+    Ok(out)
+}
+
+/// XMALab 3's header with offset columns starts with `cam0_offsetcam1_offset` and the first
+/// marker's name in one field (ledger F2): puts a field for each offset column before it.
+fn separate_offset_header(fields: &mut Vec<Cow<'_, str>>, n_cameras: usize) {
+    let offsets: String = (0..n_cameras).map(|j| format!("cam{j}_offset")).collect();
+    if let Some(name) = fields[0].strip_prefix(&offsets).map(str::to_owned) {
+        fields[0] = Cow::Owned(name);
+        fields.splice(0..0, vec![Cow::Borrowed(""); n_cameras]);
+    }
+}
+
+/// A header name without the `.<number>` that pandas and R add to a repeated one.
+fn without_repeat(name: &str) -> &str {
+    let name = name.trim();
+    match name.rsplit_once('.') {
+        Some((n, k)) if !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) => n,
+        _ => name,
+    }
+}
+
+/// The camera and the axis (true for y) a header name of the 2D points export states:
+/// `<name>_cam<n>_X` or `<name>_cam<n>_Y`, in any case.
+fn header_column(name: &str) -> Option<(usize, bool)> {
+    let name = without_repeat(name).to_ascii_lowercase();
+    let (name, y) = match name.strip_suffix("_x") {
+        Some(n) => (n, false),
+        None => (name.strip_suffix("_y")?, true),
+    };
+    Some((name.rsplit_once("_cam")?.1.parse().ok()?, y))
+}
+
+/// True when the header starts with a frame or time column. A marker can have such a name:
+/// then the names of its other columns are empty or the same.
+fn starts_with_frames(names: &[Cow<'_, str>]) -> bool {
+    let word = |name: &str| -> String {
+        let letters = without_repeat(name).chars().filter(|c| c.is_alphanumeric());
+        letters.collect::<String>().to_lowercase()
+    };
+    let first = word(&names[0]);
+    let frames = matches!(
+        first.as_str(),
+        "frame" | "frames" | "frameno" | "framenumber" | "time" | "times" | "timems" | "timestamp"
+    );
+    frames && !names[1].trim().is_empty() && word(&names[1]) != first
+}
+
+/// The axis (0 to 2) a column's name states, when it is `x`, `y` or `z` or ends in `_x`, `_y` or
+/// `_z`, in any case. A marker's own name can end so: it states nothing when the other columns
+/// of its marker, `width` in all, have no name or the same.
+fn stated_axis<S: AsRef<str>>(names: &[S], k: usize, width: usize) -> Option<usize> {
+    let name = without_repeat(names[k].as_ref());
+    let first = k / width * width;
+    let of_marker = &names[first..names.len().min(first + width)];
+    let mut others = of_marker.iter().map(|n| without_repeat(n.as_ref()));
+    if others.all(|n| n.is_empty() || n == name) {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    let axis = lower.rsplit_once('_').map_or(lower.as_str(), |n| n.1);
+    ["x", "y", "z"].iter().position(|a| *a == axis)
+}
+
+/// Ledger F95: the columns of the markers by their header names. Refused are a frame or time
+/// column at the start ([`starts_with_frames`]), a name that states another camera or axis
+/// ([`header_column`]) than its column is read as, and a z ([`stated_axis`]), which only 3D
+/// points have; a name of another form says nothing. The cameras count from 1, or from 0 when
+/// that fits the whole header; in a project of one camera the file can be any one camera's. The
+/// error is the column's index and what is wrong.
+fn check_header(names: &[Cow<'_, str>], n_cameras: usize) -> Result<(), (usize, String)> {
+    let columns: Vec<_> = names.iter().map(|n| header_column(n)).collect();
+    let mut stated = columns.iter().flatten().map(|c| c.0);
+    let first_camera = match n_cameras {
+        1 => stated.next().unwrap_or(1),
+        _ => usize::from(!stated.any(|c| c == 0)),
+    };
+    let read_as = |k: usize| (k / 2 % n_cameras, k % 2 == 1);
+    let conflict = (0..names.len()).find(|&k| {
+        let (camera, y) = read_as(k);
+        columns[k].is_some_and(|c| c != (first_camera + camera, y))
+    });
+    let (k, what) = if starts_with_frames(names) {
+        (0, "is not a marker's coordinate".to_owned())
+    } else if let Some(k) =
+        (0..names.len()).find(|&k| stated_axis(names, k, 2 * n_cameras) == Some(2))
+    {
+        (k, "is the z of a 3D point".to_owned())
+    } else if let Some(k) = conflict {
+        let (camera, y) = read_as(k);
+        let axis = if y { "y" } else { "x" };
+        let what = format!(
+            "stands over a column that is read as {axis} in camera {}",
+            camera + 1
+        );
+        (k, what)
+    } else {
+        return Ok(());
+    };
+    let cameras = match n_cameras {
+        1 => "1 camera".to_owned(),
+        n => format!("{n} cameras"),
+    };
+    Err((
+        k,
+        format!(
+            "{} {what}. The columns must be x and y in each of the project's cameras, marker by \
+             marker. Delete other columns (a frame number, row names), choose cam offset columns \
+             if the file has them, and check that it was made with {cameras}",
+            quoted_cell(&names[k])
+        ),
+    ))
 }
 
 /// `Marker::update()` on the given markers: a marker flagged for recomputation is
@@ -186,27 +437,9 @@ fn load_2d_points(
     doc: &mut Document,
     trial: usize,
     path: &Path,
-    data: &[u8],
+    file: &Points2dFile,
     options: Import2dOptions,
 ) -> Result<Vec<String>, EditError> {
-    let n_cameras = doc.project.cameras.len();
-    let empty_is_zero = doc.compat().import_2d_empty_cell_zero;
-    let file = parse_points_2d(
-        data,
-        n_cameras,
-        options.offset_columns,
-        options.header,
-        empty_is_zero,
-    );
-    // Ledger F52: a coordinate that is NaN or infinite is refused (XMALab 3 stores it).
-    if let Some(line) = file.non_finite_line
-        && !doc.compat().nonfinite_imports_accepted
-    {
-        return Err(EditError::Invalid(format!(
-            "{}, line {line}: a point coordinate is not a finite number; nothing was imported",
-            path.display()
-        )));
-    }
     let n_frames = doc.project.trials[trial].n_frames;
     let first = doc.project.trials[trial].markers.len();
     for _ in 0..file.n_markers {
@@ -293,7 +526,10 @@ fn load_2d_points(
 }
 
 /// E66 File > Import > 2D Points: each file in turn ([`load_2d_points`]) appends its
-/// markers. `Invalid` for a project without cameras.
+/// markers. `Invalid` for a project without cameras; in the default mode a file can be refused
+/// ([`read_points_2d`]). XMALab 3 mode
+/// ([`xma_model::CppCompat::nonfinite_imports_accepted`]): read by [`parse_points_2d`],
+/// which refuses nothing.
 ///
 /// Ported from ui/MainWindow.cpp, MainWindow::on_actionImport2D_Points_triggered
 /// (`:2110-2144`).
@@ -307,14 +543,27 @@ pub(super) fn import_2d_points(
     if doc.project.cameras.is_empty() {
         return Err(EditError::Invalid("the project has no cameras".to_owned()));
     }
-    let data = files
-        .iter()
-        .map(|p| read_file(p))
-        .collect::<Result<Vec<_>, _>>()?;
+    let compat = doc.compat();
+    let n_cameras = doc.project.cameras.len();
+    let empty_is_zero = compat.import_2d_empty_cell_zero;
+    let read = |path: &PathBuf| {
+        let data = read_file(path)?;
+        if compat.nonfinite_imports_accepted {
+            return Ok(parse_points_2d(
+                &data,
+                n_cameras,
+                options.offset_columns,
+                options.header,
+                empty_is_zero,
+            ));
+        }
+        read_points_2d(path, &data, n_cameras, options, empty_is_zero)
+    };
+    let read_files = files.iter().map(read).collect::<Result<Vec<_>, _>>()?;
     keeping_bodies_current(doc, trial, &[], |doc| {
         let mut messages = Vec::new();
-        for (path, data) in files.iter().zip(&data) {
-            messages.extend(load_2d_points(doc, trial, path, data, options)?);
+        for (path, file) in files.iter().zip(&read_files) {
+            messages.extend(load_2d_points(doc, trial, path, file, options)?);
         }
         Ok(outcome(messages))
     })
@@ -331,7 +580,10 @@ pub(super) fn import_2d_points(
 ///
 /// Ported from core/Trial.cpp, Trial::loadMarkersFromCSV (`:787-840`), the format of
 /// `setReferenceFromFile`. The number of points is the number of names divided by 3; a
-/// coordinates line shorter than that (an out-of-range read in the C++) is `Invalid`.
+/// coordinates line shorter than that (an out-of-range read in the C++) is `Invalid`. In the
+/// default mode a coordinate that is missing, text or not finite is refused (ledger F52, F94;
+/// [`check_coordinates`]), and so are names that do not fit (F95; [`markers_named`]) and more or
+/// fewer values than they need.
 pub(super) fn import_markers_csv(
     doc: &mut Document,
     trial: usize,
@@ -340,26 +592,31 @@ pub(super) fn import_markers_csv(
 ) -> EditResult {
     check_trial(doc, trial)?;
     let data = read_file(path)?;
-    let (names, coords) = read_reference_lines(&data);
-    let n = names.len() / 3;
-    if coords.len() < 3 * n {
+    let as_xmalab3 = doc.compat().nonfinite_imports_accepted;
+    let (names, coords, line) = read_reference_lines(&data, as_xmalab3);
+    let n = if as_xmalab3 {
+        names.len() / 3
+    } else {
+        markers_named(path, &names)?
+    };
+    if !as_xmalab3 {
+        let values = filled(&coords, 0);
+        check_coordinates(path, line, &coords[..values.min(3 * n)])?;
+        if values != 3 * n {
+            let hint = if values > 3 * n { "," } else { "" };
+            return Err(EditError::Rejected(format!(
+                "{}, line {line}: {} for {}; {MARKER_COLUMNS}{}",
+                path.display(),
+                count(values, "value"),
+                count(n, "marker"),
+                separator_hint(hint)
+            )));
+        }
+    } else if coords.len() < 3 * n {
         return Err(EditError::Invalid(format!(
             "{}: {} coordinates for {n} points",
             path.display(),
             coords.len()
-        )));
-    }
-    // Ledger F52: a coordinate that is NaN or infinite is refused (XMALab 3 stores it).
-    if !doc.compat().nonfinite_imports_accepted
-        && let Some(i) = (0..n).find(|&i| {
-            let p = reference_entry(&names, &coords, i).1;
-            !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
-        })
-    {
-        return Err(EditError::Invalid(format!(
-            "{}, line 2: a coordinate of point {} is not a finite number",
-            path.display(),
-            i + 1
         )));
     }
     keeping_bodies_current(doc, trial, &[], |doc| {
@@ -389,22 +646,57 @@ pub(super) fn import_markers_csv(
     })
 }
 
+/// What a refused marker file should have been.
+const MARKER_COLUMNS: &str = "a marker takes three columns side by side, its x, y and z, and the \
+                              file can have no other column, such as row names";
+
+/// Ledger F95: the number of markers a marker file names, three columns each. Columns without a
+/// name at the end count only as far as they complete the last marker, whose name can stand over
+/// its first column alone. Refused when names are left over (XMALab drops them), when there are
+/// none, and when a name states another axis than its column is read as ([`stated_axis`]).
+fn markers_named(path: &Path, names: &[String]) -> Result<usize, EditError> {
+    let named = filled(names, 0);
+    let columns = named.next_multiple_of(3);
+    let wrong_axis = |k: &usize| stated_axis(names, *k, 3).is_some_and(|axis| axis != k % 3);
+    let what = if named == 0 || names.len() < columns {
+        format!(": {}", count(named, "name"))
+    } else if let Some(k) = (0..named).find(wrong_axis) {
+        let (name, axis) = (quoted_cell(&names[k]), ["x", "y", "z"][k % 3]);
+        format!(
+            ", column {}: {name} stands over a column that is read as {axis}",
+            k + 1
+        )
+    } else {
+        return Ok(columns / 3);
+    };
+    Err(EditError::Rejected(format!(
+        "{}, line 1{what}; {MARKER_COLUMNS}{}",
+        path.display(),
+        columns_hint(names)
+    )))
+}
+
 /// E71 "Rename": each line `<number>,...,<name>` names marker `<number>` (1-based); numbers
-/// out of range, and lines whose first field is not a number, are ignored.
+/// out of range are ignored. A line whose first field is not a number is ignored by XMALab 3;
+/// the default mode takes line 1 for a header line then, with a Console line, and refuses
+/// another (ledger F94). It reads quoted names (F96).
 ///
 /// Ported from core/Trial.cpp, Trial::renameMarkersFromCSV (`:768-785`).
 pub(super) fn rename_markers_from_csv(doc: &mut Document, trial: usize, path: &Path) -> EditResult {
     check_trial(doc, trial)?;
     let data = read_file(path)?;
-    let renames: Vec<(i64, String)> = lines(&data)
-        .into_iter()
-        .map(|line| {
+    let mut messages = Vec::new();
+    let renames: Vec<(i64, String)> = if doc.compat().nonfinite_imports_accepted {
+        let rename = |line| {
             let text = qstring(line);
             let fields = split_commas(&text);
             let id = i64::from(qt_to_int(fields[0])) - 1;
             (id, fields.last().copied().unwrap_or("").to_owned())
-        })
-        .collect();
+        };
+        lines(&data).into_iter().map(rename).collect()
+    } else {
+        read_renames(path, &data, &mut messages)?
+    };
     let n = doc.project.trials[trial].markers.len();
     for (id, name) in renames {
         if let Ok(m) = usize::try_from(id)
@@ -414,7 +706,44 @@ pub(super) fn rename_markers_from_csv(doc: &mut Document, trial: usize, path: &P
             Arc::make_mut(&mut trial_mut(doc, trial).markers[m]).description = name;
         }
     }
-    Ok(EditOutcome::none())
+    Ok(outcome(messages))
+}
+
+/// The marker indices (from 0; those outside the trial are ignored later) and new names of a
+/// "Rename" file in the default mode; lines without any value are left out, and so is a header
+/// line, with a line in `messages`.
+fn read_renames(
+    path: &Path,
+    data: &[u8],
+    messages: &mut Vec<String>,
+) -> Result<Vec<(i64, String)>, EditError> {
+    let mut renames = Vec::new();
+    for CsvRecord { line, mut fields } in CsvRecords::new(data) {
+        if filled(&fields, 0) == 0 {
+            continue;
+        }
+        let Ok(id) = fields[0].trim().parse::<i32>() else {
+            let cell = quoted_cell(&fields[0]);
+            let hint = separator_hint(&fields[0]);
+            let number = matches!(Cell::read(&fields[0]), Cell::Number(_));
+            if line == 1 && !number && hint.is_empty() {
+                messages.push(format!(
+                    "{}, line 1: {cell} is not a marker number; the line was skipped as a header \
+                     line.",
+                    path.display()
+                ));
+                continue;
+            }
+            return Err(EditError::Rejected(format!(
+                "{}, line {line}: {cell} is not a marker number. Each line after a header line \
+                 must hold a marker's number and its new name{hint}; nothing was renamed",
+                path.display()
+            )));
+        };
+        let name = fields.pop().unwrap_or_default().into_owned();
+        renames.push((i64::from(id) - 1, name));
+    }
+    Ok(renames)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -432,12 +761,18 @@ fn settings_patch(doc: &Document) -> SettingsPatch {
     patch
 }
 
-/// Reads another project file with this document's settings and mode.
-fn read_other(doc: &Document, path: &Path) -> Result<xma_io::LoadedProject, EditError> {
+/// Reads another project file with this document's settings and mode; `disable_image_search`
+/// as in [`OpenOptions`].
+fn read_other(
+    doc: &Document,
+    path: &Path,
+    disable_image_search: bool,
+) -> Result<xma_io::LoadedProject, EditError> {
     let options = OpenOptions {
         base_settings: doc.settings().clone(),
         overrides: settings_patch(doc),
         compat: doc.compat(),
+        disable_image_search,
     };
     read_project(path, &options).map_err(|e| EditError::Io {
         path: path.to_path_buf(),
@@ -478,7 +813,8 @@ pub(super) fn import_markers_from_project(
     source_trial: &str,
 ) -> EditResult {
     check_trial(doc, trial)?;
-    let loaded = read_other(doc, path)?;
+    // No video is needed for the markers and bodies.
+    let loaded = read_other(doc, path, true)?;
     let Some(k) = loaded
         .project
         .trials
@@ -662,6 +998,12 @@ pub(super) fn copy_markers_from_trial(
 /// both modes: XMALab 3 abandons them). After a Default trial is imported, it is applied to the trials linked to
 /// it ("Apply to trials", E27). `Invalid` when a name is not in the file.
 ///
+/// A trial whose name the project already has gets a free one, "Trial 1 (2)", and a message
+/// says so (ledger F90; XMALab 3 mode: it keeps its name, and the two trials then share a
+/// folder of the saved file). So does an ordinary trial named "Default" (ledger F93), and
+/// one the project has when the Default trial is imported. What the reader had to say about
+/// an imported trial is among the messages (not in the XMALab 3 mode).
+///
 /// A file whose project has another number of cameras is `Rejected` in both modes, with a
 /// sentence giving both counts (ledger F33): the C++ builds the trial with this project's
 /// cameras and reads each marker's 2D rows for that many cameras, so with fewer cameras in
@@ -679,7 +1021,7 @@ pub(super) fn import_trials(
     trials: &[String],
     replace_default: bool,
 ) -> EditResult {
-    let loaded = read_other(doc, path)?;
+    let loaded = read_other(doc, path, doc.session().disable_image_search)?;
     let (theirs, ours) = (loaded.project.cameras.len(), doc.project.cameras.len());
     if theirs != ours {
         return Err(EditError::Rejected(format!(
@@ -719,8 +1061,33 @@ pub(super) fn import_trials(
             reset_references_at_load(&mut tmp, compat);
             trial = tmp.trials[0].as_ref().clone();
         }
-        let source = loaded.trial_sources.get(k).cloned();
+        if !compat.imported_trial_keeps_taken_name && !trial.is_default {
+            let reserved = trial.name == DEFAULT_TRIAL_NAME;
+            let taken = doc.project.trials.iter().any(|t| t.name == trial.name);
+            if (reserved || taken)
+                && let Some(name) = free_trial_name(doc, &trial.name, trials)
+            {
+                messages.push(format!(
+                    "The trial \"{}\" of {} was imported as \"{name}\": {}.",
+                    trial.name,
+                    path.display(),
+                    if reserved {
+                        "that name is kept for the Default trial"
+                    } else {
+                        "the project already has a trial of that name"
+                    }
+                ));
+                trial.name = name;
+            }
+        }
+        let source = loaded.trial_sources.get(k).cloned().map(|mut s| {
+            s.imported_from = Some(path.to_path_buf());
+            s
+        });
         let existing_default = doc.project.trials.iter().position(|t| t.is_default);
+        if trial.is_default && (replace_default || existing_default.is_none()) {
+            messages.extend(free_the_default_name(doc, trials));
+        }
         let index = match (trial.is_default, existing_default) {
             (true, Some(d)) => {
                 if !replace_default {
@@ -752,6 +1119,13 @@ pub(super) fn import_trials(
                 n
             }
         };
+        if !compat.frame_count_from_stored_path_only {
+            // How its frames were counted (ledger F91), whose points it shows (F89), ...
+            let about = xma_io::about_trial(&loaded.project.trials[k].name);
+            for w in loaded.warnings.iter().filter(|w| w.starts_with(&about)) {
+                messages.push(format!("{}: {w}", path.display()));
+            }
+        }
         doc.set_trial_requires_recomputation(index, true);
         if doc.project.trials[index].is_default {
             messages.extend(super::trials::apply_default_to_trials(doc)?.messages);

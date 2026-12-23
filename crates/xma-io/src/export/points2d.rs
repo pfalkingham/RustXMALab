@@ -11,6 +11,7 @@ use xma_vision::camera::CameraModel;
 
 use super::{ExportError, ExportFile, ExportOutput, check_trial, g, marker_export_name, padded};
 use crate::cfmt::MISSING_NAN;
+use crate::cparse::csv_label;
 
 /// Options of the 2D export. The default is what the GUI passes by default
 /// (`core/Settings.cpp:176-187`).
@@ -34,7 +35,8 @@ pub struct Points2dOptions {
     /// offset columns, the header's offset fields `cam<j>_offset` numbered from 0 with no
     /// separators; fixed, `cam<j+1>_offset,` per camera, one field per data column; data
     /// rows are the same either way) and [`CppCompat::export_details`] (ledger F25: file
-    /// names with an empty description, line ends without markers). Default: fixed.
+    /// names with an empty description, line ends without markers; ledger F96: names with a
+    /// comma, a quote or a line break not quoted). Default: fixed.
     pub compat: CppCompat,
     /// Only this camera (the C++ `id`; the GUI's 2D export passes -1, every camera; "All
     /// Trials for External" passes one camera).
@@ -89,17 +91,18 @@ fn offset_values(out: &mut String, cams: std::ops::Range<usize>) {
     }
 }
 
-/// `<name>_cam<j+1>_X,<name>_cam<j+1>_Y`.
-fn header_pair(out: &mut String, name: &str, j: usize) {
-    let cam = (j + 1).to_string();
-    out.push_str(name);
-    out.push_str("_cam");
-    out.push_str(&cam);
-    out.push_str("_X,");
-    out.push_str(name);
-    out.push_str("_cam");
-    out.push_str(&cam);
-    out.push_str("_Y");
+/// `<name>_cam<j+1>_X,<name>_cam<j+1>_Y`, quoted where needed ([`csv_label`]).
+fn header_pair(out: &mut String, name: &str, j: usize, compat: CppCompat) {
+    let cam = j + 1;
+    out.push_str(&csv_label(
+        &format!("{name}_cam{cam}_X"),
+        compat.export_details,
+    ));
+    out.push(',');
+    out.push_str(&csv_label(
+        &format!("{name}_cam{cam}_Y"),
+        compat.export_details,
+    ));
 }
 
 /// What every value of a 2D export reads.
@@ -216,7 +219,7 @@ pub fn points_2d_file(
         for (i, m) in trial.markers.iter().enumerate() {
             let name = marker_export_name(&m.description, i);
             for j in cams.clone() {
-                header_pair(&mut out, &name, j);
+                header_pair(&mut out, &name, j, opts.compat);
                 if i != n_markers - 1 || j != end - 1 {
                     out.push(',');
                 } else {
@@ -269,7 +272,7 @@ pub fn points_2d_marker_file(
         }
         let name = marker_export_name(&trial.markers[marker].description, marker);
         for j in cams.clone() {
-            header_pair(&mut out, &name, j);
+            header_pair(&mut out, &name, j, opts.compat);
             out.push(if j != end - 1 { ',' } else { '\n' });
         }
     }

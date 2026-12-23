@@ -520,7 +520,7 @@ impl BlenderScene {
                 s.push_str(
                     "A body's bone mesh (the OBJ file in meshes/, imported without axis\n\
                      conversion) is its child, named after it with _mesh, scaled by the body's\n\
-                     mesh scale.\n",
+                     mesh scale and hidden at the same frames as the body.\n",
                 );
             }
             s.push_str(

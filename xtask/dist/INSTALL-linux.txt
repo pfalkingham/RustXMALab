@@ -42,9 +42,9 @@ need the glibc version of the machine they were built on, or newer:
 
 xma needs nothing more.
 
-rustxmalab loads these system libraries when it opens its window. They are part
-of every Linux desktop; on a server or a minimal install, install them with
-your package manager:
+rustxmalab loads these system libraries when it opens its window or a file
+dialog. They are part of every Linux desktop; on a server or a minimal install,
+install them with your package manager:
 
   Window system, Wayland:  libwayland-client.so.0, libxkbcommon.so.0
   Window system, X11:      libX11.so.6, libX11-xcb.so.1, libxcb.so.1,
@@ -53,16 +53,19 @@ your package manager:
   Graphics:                libvulkan.so.1 with a Vulkan driver for the
                            graphics card (Mesa, or the vendor's driver), or
                            else libEGL.so.1 with an OpenGL ES 3 driver
+                           (on Wayland also libwayland-egl.so.1)
+  File dialogs:            libdbus-1.so.3, or else the program zenity
 
 The program uses Wayland when it runs in a Wayland session and X11
 otherwise; only the libraries for the one in use are needed.
 
-Debian or Ubuntu:  sudo apt install libwayland-client0 libxkbcommon0
-                   libxkbcommon-x11-0 libx11-6 libx11-xcb1 libxcursor1 libxi6
-                   libvulkan1 mesa-vulkan-drivers
-Fedora:            sudo dnf install libwayland-client libxkbcommon
-                   libxkbcommon-x11 libX11 libX11-xcb libXcursor libXi
-                   vulkan-loader mesa-vulkan-drivers
+Debian or Ubuntu:  sudo apt install libwayland-client0 libwayland-egl1
+                   libxkbcommon0 libxkbcommon-x11-0 libx11-6 libx11-xcb1
+                   libxcb1 libxcursor1 libxi6 libvulkan1 mesa-vulkan-drivers
+                   libdbus-1-3
+Fedora:            sudo dnf install libwayland-client libwayland-egl
+                   libxkbcommon libxkbcommon-x11 libX11 libX11-xcb libxcb
+                   libXcursor libXi vulkan-loader mesa-vulkan-drivers dbus-libs
 
 Video files
 -----------

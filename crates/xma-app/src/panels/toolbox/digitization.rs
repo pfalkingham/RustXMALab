@@ -46,21 +46,22 @@
 //! always be unticked (outside a run): when the method becomes unavailable while it is
 //! ticked (a camera hidden, say), the sentence replaces the hint under it and the groups'
 //! buttons are disabled. Most of the method's settings are not shown: the defaults are used,
-//! but for five check boxes under the hint while the box above is ticked, each disabled while
-//! a run is open, and all five ticked at start (parity ledger U171, U179). "Separate touching dots"
+//! but for six check boxes under the hint while the box above is ticked, each disabled while
+//! a run is open, and all six ticked at start (parity ledger U171, U179, U192). "Separate touching dots"
 //! (parity ledger U169) sets `MultiTrackParams::split_touching` for every multi-camera run
 //! started from the window. Under it (parity ledger U170): "Recognise a lost marker by its
 //! distances" (`stat_links`, ledger A224), "Place a lost marker by its distances"
 //! (`distance_placement`, ledger A225) and "Remove old points on another marker's dot"
 //! (`keep_dot_rule`, rule (b) of ledger A221). Under those (parity ledger U179): "Follow the
-//! whole body's movement" (`consensus_shift`, ledger A228). Each is written to its `AppState`
+//! whole body's movement" (`consensus_shift`, ledger A228), and last (parity ledger U192)
+//! "Follow markers through joined shapes" (`joined_shapes`, ledger A235). Each is written to its `AppState`
 //! field (`multi_split_touching`, `multi_stat_links`, `multi_distance_placement`,
-//! `multi_keep_dot_rule`, `multi_consensus_shift`; all true while the multi-camera box is
+//! `multi_keep_dot_rule`, `multi_consensus_shift`, `multi_joined_shapes`; all true while the multi-camera box is
 //! unticked), which [`crate::tracking_ui::multi_params`] reads when a run starts.
 //!
 //! Working: the tracking buttons (E8 to E11, [`crate::tracking_ui`]: a press requests the
 //! run, the continuous buttons show checked while their run goes on and a second press stops
-//! it), the multi-camera check box with its five options and the interpolation group ("Set Interpolation" raises `Action::SetInterpolationRange`, which
+//! it), the multi-camera check box with its six options and the interpolation group ("Set Interpolation" raises `Action::SetInterpolationRange`, which
 //! the Plot panel handles; "active" and "all" request `Edit::Interpolate`, also from the I
 //! and Shift+I keys through [`interpolate_request`]). "Add Trial" raises `Action::AddTrial`
 //! (the New Trial dialog, as the "+" of the workspace bar).
@@ -93,6 +94,10 @@ pub const KEEP_DOT_RULE_TIP: &str = "A multi-camera run keeps the points already
 /// `MultiTrackParams::consensus_shift`, ledger A228).
 pub const CONSENSUS_SHIFT_TIP: &str = "When most of the markers in a camera have jumped by the same amount since the last frame, it is the animal that moved, so every marker's search in that camera follows that jump. This keeps markers through a sudden start or change of speed, and on the first step of a run started from one frame. Ticked (the default): the jump is followed. Unticked: each marker is predicted on its own, from its own movement. New in this program.";
 
+/// Tooltip of "Follow markers through joined shapes" (new in this program, ledger U192;
+/// `MultiTrackParams::joined_shapes`, ledger A235).
+pub const JOINED_SHAPES_TIP: &str = "Where a marker's shadow runs into another marker's (two pins crossing, for example), its position is taken from the marker's own picture, not from the middle of the joined shape, and kept only if another camera agrees. Such points are less exact than ordinary ones.";
+
 /// The page's own state.
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
@@ -115,6 +120,9 @@ pub struct DigitizationPage {
     /// "Follow the whole body's movement" (new, ledger U179; checked at start):
     /// `MultiTrackParams::consensus_shift` (ledger A228).
     pub consensus_shift: bool,
+    /// "Follow markers through joined shapes" (new, ledger U192; checked at start):
+    /// `MultiTrackParams::joined_shapes` (ledger A235).
+    pub joined_shapes: bool,
 }
 
 impl Default for DigitizationPage {
@@ -126,6 +134,7 @@ impl Default for DigitizationPage {
             distance_placement: true,
             keep_dot_rule: true,
             consensus_shift: true,
+            joined_shapes: true,
         }
     }
 }
@@ -345,6 +354,12 @@ impl DigitizationPage {
                         "Follow the whole body's movement",
                         CONSENSUS_SHIFT_TIP,
                     ),
+                    // New (ledger U192), built the same way.
+                    (
+                        &mut self.joined_shapes,
+                        "Follow markers through joined shapes",
+                        JOINED_SHAPES_TIP,
+                    ),
                 ] {
                     ui.add_enabled(
                         cx.state.running_track.is_none(),
@@ -366,6 +381,7 @@ impl DigitizationPage {
             cx.state.multi_distance_placement = !self.multi_camera || self.distance_placement;
             cx.state.multi_keep_dot_rule = !self.multi_camera || self.keep_dot_rule;
             cx.state.multi_consensus_shift = !self.multi_camera || self.consensus_shift;
+            cx.state.multi_joined_shapes = !self.multi_camera || self.joined_shapes;
         });
     }
 }

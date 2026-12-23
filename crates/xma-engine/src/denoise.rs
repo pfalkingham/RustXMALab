@@ -279,6 +279,16 @@ impl DenoiseJob {
         }
     }
 
+    /// How many of the files [`DenoiseJob::run`] writes exist already: the window asks before
+    /// it replaces them (ledger U186).
+    #[must_use]
+    pub fn existing_files(&self) -> usize {
+        let dir = camera_folder(&self.folder, self.camera);
+        let name = |f| output_path(&self.folder, self.camera, &self.base, f);
+        let there = crate::export::existing_frames(&dir, name);
+        there.iter().filter(|f| **f < self.frames).count()
+    }
+
     /// Denoises and writes every frame, calling `progress` before each and stopping before
     /// the next once `cancel` returns true.
     ///

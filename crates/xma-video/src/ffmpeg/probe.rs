@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::tools::{FfmpegTools, run_capture};
+use super::tools::{FfmpegTools, lost_file, run_capture};
 use crate::VideoError;
 
 /// The presentation timestamps and keyframes of a video's first video stream,
@@ -42,10 +42,42 @@ pub struct FrameIndex {
     /// Presentation timestamps in stream time-base units, ascending; frame `n`
     /// has `pts[n]`.
     pub pts: Vec<i64>,
+    /// `pts` holds decoding timestamps: the container states no presentation timestamps (AVI
+    /// and MPEG program streams with B-frames).
+    pub pts_from_dts: bool,
+    /// How many frames the decoder holds back to put them in the order shown (ffprobe's
+    /// `has_b_frames`), when it is stated.
+    pub held_back: Option<usize>,
+    /// An H.264 video that does not state how many frames it reorders, in a container that
+    /// states decoding times only. ffmpeg's decoder then holds back only as many as it has
+    /// needed so far, and more from the first B-frame on, which can come late. Told to be
+    /// strict, it holds back the most the video's level allows from the start: `held_back` is
+    /// that number, and the decoder has to be told the same.
+    pub strict: bool,
     /// Keyframe flag of each frame, in presentation order.
     pub key: Vec<bool>,
+    /// The packet is too small to hold a picture (a capture program writes such a one for a
+    /// frame it dropped).
+    pub hollow: Vec<bool>,
+    /// The first frame is a keyframe in the file too; `key` says so of it in any case.
+    pub starts_with_key: bool,
     /// Packets flagged for discard and left out of the index.
     pub discarded_packets: usize,
+}
+
+/// Tells the decoder, of ffprobe and of ffmpeg, to be strict; see [`FrameIndex::strict`]. Only
+/// the decoder: the program that reads the container has an option of the same name.
+pub(super) const STRICT: [&str; 2] = ["-strict:v", "strict"];
+
+/// Bytes of the smallest packet that can hold a picture: a start code and a type take four or
+/// five.
+const LEAST_PICTURE: u64 = 5;
+
+/// What the list of packets says of one.
+#[derive(Clone, Copy)]
+struct Packet {
+    key: bool,
+    hollow: bool,
 }
 
 fn ratio(s: &str) -> (i64, i64) {
@@ -113,8 +145,8 @@ impl FrameIndex {
             "v:0",
             "-show_entries",
             "stream=codec_name,width,height,pix_fmt,color_range,time_base,r_frame_rate,\
-             avg_frame_rate,nb_frames,duration_ts:stream_side_data=rotation:\
-             format=start_time,duration:packet=pts,dts,flags",
+             avg_frame_rate,nb_frames,duration_ts,has_b_frames:stream_side_data=rotation:\
+             format=start_time,duration:packet=pts,dts,flags,size",
             "-of",
             "compact",
         ]
@@ -124,14 +156,42 @@ impl FrameIndex {
         args.push(path.as_os_str().to_owned());
         let out = run_capture(&tools.ffprobe, &args)?;
         if !out.status.success() {
+            let text = String::from_utf8_lossy(&out.stderr);
+            if let Some(e) = lost_file(path, &text) {
+                return Err(e);
+            }
             return Err(VideoError::Ffmpeg(format!(
                 "ffprobe could not read {}: {}",
                 path.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
+                text.trim()
             )));
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        Self::parse(path, &text)
+        let mut index = Self::parse(path, &text)?;
+        if index.codec == "h264" && index.pts_from_dts {
+            index.hold_back_strictly(tools);
+        }
+        Ok(index)
+    }
+
+    /// Sets [`FrameIndex::strict`]: a decoder told to be strict holds back another number of
+    /// frames only when the video does not state it.
+    fn hold_back_strictly(&mut self, tools: &FfmpegTools) {
+        let mut args: Vec<std::ffi::OsString> = ["-v", "error"]
+            .into_iter()
+            .chain(STRICT)
+            .chain(["-select_streams", "v:0"])
+            .chain(["-show_entries", "stream=has_b_frames", "-of", "csv=p=0"])
+            .map(Into::into)
+            .collect();
+        args.push(self.path.as_os_str().to_owned());
+        let held = run_capture(&tools.ffprobe, &args)
+            .ok()
+            .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse().ok());
+        if held > self.held_back {
+            self.held_back = held;
+            self.strict = true;
+        }
     }
 
     /// Parses the output of the `ffprobe` command in [`FrameIndex::probe`].
@@ -139,8 +199,8 @@ impl FrameIndex {
         let mut stream: Option<Line> = None;
         let mut format: Option<Line> = None;
         let mut rotation = 0i32;
-        // (pts, dts, keyframe) in decoding order
-        let mut packets: Vec<(Option<i64>, Option<i64>, bool)> = Vec::new();
+        // (pts, dts, what it is) in decoding order
+        let mut packets: Vec<(Option<i64>, Option<i64>, Packet)> = Vec::new();
         let mut discarded = 0;
         for raw in text.lines() {
             let line = Line::parse(raw.trim());
@@ -153,7 +213,12 @@ impl FrameIndex {
                     }
                     let pts = line.get("pts").and_then(|v| v.parse().ok());
                     let dts = line.get("dts").and_then(|v| v.parse().ok());
-                    packets.push((pts, dts, flags.contains('K')));
+                    let size = line.get("size").and_then(|v| v.parse::<u64>().ok());
+                    let packet = Packet {
+                        key: flags.contains('K'),
+                        hollow: size.is_some_and(|s| s < LEAST_PICTURE),
+                    };
+                    packets.push((pts, dts, packet));
                 }
                 "stream" => {
                     if let Some(r) = line.rotation() {
@@ -198,7 +263,7 @@ impl FrameIndex {
         // streams) present in decoding order.
         let all_pts = packets.iter().all(|p| p.0.is_some());
         let all_dts = packets.iter().all(|p| p.1.is_some());
-        let mut frames: Vec<(i64, bool)> = if all_pts {
+        let mut frames: Vec<(i64, Packet)> = if all_pts {
             packets.iter().map(|p| (p.0.unwrap_or(0), p.2)).collect()
         } else if all_dts {
             packets.iter().map(|p| (p.1.unwrap_or(0), p.2)).collect()
@@ -210,10 +275,11 @@ impl FrameIndex {
             });
         };
         frames.sort_by_key(|f| f.0);
+        let starts_with_key = frames.first().is_some_and(|f| f.1.key);
         if let Some(first) = frames.first_mut() {
             // Decoding always starts at the first frame, so it serves as a
             // keyframe for seeking even when the container does not flag it.
-            first.1 = true;
+            first.1.key = true;
         }
 
         let start_time = format
@@ -241,7 +307,12 @@ impl FrameIndex {
             start_time,
             rotation,
             pts: frames.iter().map(|f| f.0).collect(),
-            key: frames.iter().map(|f| f.1).collect(),
+            pts_from_dts: !all_pts,
+            held_back: stream.get("has_b_frames").and_then(|v| v.parse().ok()),
+            starts_with_key,
+            key: frames.iter().map(|f| f.1.key).collect(),
+            hollow: frames.iter().map(|f| f.1.hollow).collect(),
+            strict: false,
             discarded_packets: discarded,
         })
     }

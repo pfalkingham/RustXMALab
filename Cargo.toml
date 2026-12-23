@@ -4,7 +4,7 @@ members = ["crates/*", "xtask"]
 exclude = ["spikes", "oracle", "patches"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -102,3 +102,19 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
+
+# For trying a change in the window: `cargo quick` builds `target/quick/rustxmalab`. After a
+# small change it is ready in a few seconds, where a release build takes more than a minute, and
+# tracking runs 10 to 25 % slower. Programs for other people are built with the release profile.
+[profile.quick]
+inherits = "release"
+lto = "off"
+# More units rebuild no faster and make the program slower; without `incremental` a rebuild
+# takes several times as long.
+codegen-units = 16
+incremental = true
+
+# Dependencies are compiled once, as in the release profile.
+[profile.quick.package."*"]
+codegen-units = 1
+debug = false

@@ -25,7 +25,8 @@ use xma_io::portal::MAX_METADATA_TOKENS;
 use xma_io::xml::tokenize;
 use xma_io::xml::{Token, XmlWriter, element_text, tokenize_lenient_limited};
 use xma_model::{
-    CalibrationObject, CalibrationType, CppCompat, Marker, MarkerStatus, Project, RigidBody, Trial,
+    CalibrationObject, CalibrationType, Camera, CppCompat, Marker, MarkerStatus, Project,
+    RigidBody, Trial,
 };
 
 use crate::Document;
@@ -72,6 +73,29 @@ fn file_id_in(tokens: &[Token], filename: &str) -> i64 {
         }
     }
     -1
+}
+
+/// [`file_id_in`] of an image of `cam`. New dataset stores the second image of one name as
+/// `cam1_2.tif` or `cam1_grid.tif` (ledger F92); the metadata has it as `cam1.tif`. So a name
+/// of that form that the metadata does not have is looked up as the image of the camera it
+/// was named after. (Of two files of one name the metadata's first is found, as in XMALab.)
+fn image_file_id(tokens: &[Token], cam: &Camera, name: &str) -> i64 {
+    let id = file_id_in(tokens, name);
+    let (base, extension) = name.split_at(name.rfind('.').unwrap_or(name.len()));
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let first = match base.rsplit_once('_') {
+        Some((b, n)) if number(n) => b.strip_suffix("_grid").unwrap_or(b),
+        Some((b, "grid")) => b,
+        _ => return id,
+    };
+    let first = format!("{first}{extension}");
+    let same = |n: &str| n.to_lowercase() == first.to_lowercase();
+    let renamed = cam.calibration_images.iter().any(|i| same(&i.filename));
+    if id == -1 && renamed {
+        file_id_in(tokens, &first)
+    } else {
+        id
+    }
 }
 
 /// `Marker::getFirstTrackedFrame(cam)` (1-based) or -1.
@@ -247,7 +271,7 @@ pub fn xma_metadata_xml(doc: &Document, trials: &[usize], date_modified: &str) -
                 w.attribute("camera-portalid", &cam.portal_id.to_string());
                 w.attribute(
                     "FileId",
-                    &file_id_in(&metadata, &u.image_filename).to_string(),
+                    &image_file_id(&metadata, cam, &u.image_filename).to_string(),
                 );
                 w.characters(&u.image_filename);
                 w.end_element();
@@ -294,7 +318,7 @@ pub fn xma_metadata_xml(doc: &Document, trials: &[usize], date_modified: &str) -
             w.attribute("error", &format_qt_number(mean));
             for (n, e, f) in &per_image {
                 w.start_element("File");
-                w.attribute("FileId", &file_id_in(&metadata, f).to_string());
+                w.attribute("FileId", &image_file_id(&metadata, cam, f).to_string());
                 w.attribute("points", &n.to_string());
                 w.attribute("error", &format_qt_number(*e));
                 w.characters(f);

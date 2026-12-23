@@ -193,8 +193,8 @@ fn cpu_count() -> usize {
 ///
 /// The kernels' symmetry halves the multiplies, as OpenCV's `hlineSmoothONa_yzy_a` and
 /// `vlineSmoothONa_yzy_a` do: `k_t (x[c - t] + x[c + t])`. Every partial sum is at most the
-/// full sum, which is at most `255 * 256` for a row (it fits the `u16` of the row buffer)
-/// and `255 * 256 * 256` for a column, so all are exact in `u32` whatever the kernel length.
+/// full sum, which is at most `255 * 256` for a row and for each byte of the row values in a
+/// column, so all are exact in `u16` whatever the kernel length.
 ///
 /// Ported from `modules/imgproc/src/smooth.simd.hpp`, `fixedSmoothInvoker` (with
 /// `hlineSmoothONa_yzy_a` and `vlineSmoothONa_yzy_a`).
@@ -215,29 +215,26 @@ fn blur_u8_fixed(
     // The pixels whose window lies inside the row: x in rx..width - rx.
     let (lo, hi) = (rx.min(width), width.saturating_sub(rx).max(rx.min(width)));
     let row_band = |first: usize, chunk: &mut [u16]| {
-        let mut acc = vec![0u32; hi - lo];
         for (r, out) in chunk.chunks_mut(width).enumerate() {
             let row = &src[(first + r) * width..][..width];
-            // Inside: a tap at a time over the whole run of pixels.
-            let w0 = u32::from(kcx[0]);
-            for (a, &v) in acc.iter_mut().zip(&row[lo..hi]) {
-                *a = w0 * u32::from(v);
+            // Inside: a tap at a time over the whole run of pixels, in 16 bits (every
+            // partial sum fits, see above), which the compiler turns into vector code on
+            // any x86-64 machine.
+            let w0 = kcx[0];
+            for (o, &v) in out[lo..hi].iter_mut().zip(&row[lo..hi]) {
+                *o = w0.wrapping_mul(u16::from(v));
             }
             if lo < hi {
                 for (t, &w) in kcx.iter().enumerate().skip(1) {
-                    let w = u32::from(w);
                     let (left, right) = (&row[lo - t..hi - t], &row[lo + t..hi + t]);
-                    for ((a, &va), &vb) in acc.iter_mut().zip(left).zip(right) {
-                        *a += w * (u32::from(va) + u32::from(vb));
+                    for ((o, &va), &vb) in out[lo..hi].iter_mut().zip(left).zip(right) {
+                        *o = o.wrapping_add(w.wrapping_mul(u16::from(va) + u16::from(vb)));
                     }
                 }
             }
-            for (o, &a) in out[lo..hi].iter_mut().zip(&acc) {
-                *o = a as u16;
-            }
             // The edges, reflected.
             for x in (0..lo).chain(hi..width) {
-                let mut a = w0 * u32::from(row[x]);
+                let mut a = u32::from(w0) * u32::from(row[x]);
                 for (t, &w) in kcx.iter().enumerate().skip(1) {
                     let xa = reflect101(x as isize - t as isize, width);
                     let xb = reflect101(x as isize + t as isize, width);
@@ -260,24 +257,33 @@ fn blur_u8_fixed(
     // Columns: 8.8 x 8.8 into 16.16, then (v + 2^15) >> 16.
     let mut dst = vec![0u8; width * height];
     let rows = &rows;
+    // The high and the low byte of each row value are summed apart, each sum at most
+    // 255 * 256, so that 16 bits hold it: `256 * high + low` is the exact column sum.
     let col_band = |first: usize, chunk: &mut [u8]| {
-        let mut acc = vec![0u32; width];
+        let mut high = vec![0u16; width];
+        let mut low = vec![0u16; width];
         for (r, out) in chunk.chunks_mut(width).enumerate() {
             let y = first + r;
-            let w0 = u32::from(kcy[0]);
-            for (a, &v) in acc.iter_mut().zip(&rows[y * width..][..width]) {
-                *a = w0 * u32::from(v);
+            let w0 = kcy[0];
+            for ((h, l), &v) in high
+                .iter_mut()
+                .zip(&mut low)
+                .zip(&rows[y * width..][..width])
+            {
+                *h = w0.wrapping_mul(v >> 8);
+                *l = w0.wrapping_mul(v & 255);
             }
             for (t, &w) in kcy.iter().enumerate().skip(1) {
                 let ya = reflect101(y as isize - t as isize, height);
                 let yb = reflect101(y as isize + t as isize, height);
                 let (ra, rb) = (&rows[ya * width..][..width], &rows[yb * width..][..width]);
-                let w = u32::from(w);
-                for ((a, &va), &vb) in acc.iter_mut().zip(ra).zip(rb) {
-                    *a += w * (u32::from(va) + u32::from(vb));
+                for (((h, l), &va), &vb) in high.iter_mut().zip(&mut low).zip(ra).zip(rb) {
+                    *h = h.wrapping_add(w.wrapping_mul((va >> 8) + (vb >> 8)));
+                    *l = l.wrapping_add(w.wrapping_mul((va & 255) + (vb & 255)));
                 }
             }
-            for (o, &a) in out.iter_mut().zip(&acc) {
+            for ((o, &h), &l) in out.iter_mut().zip(&high).zip(&low) {
+                let a = (u32::from(h) << 8) + u32::from(l);
                 *o = ((a + (1 << 15)) >> 16).min(255) as u8;
             }
         }

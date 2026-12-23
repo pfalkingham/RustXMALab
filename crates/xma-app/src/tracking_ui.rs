@@ -256,9 +256,10 @@ pub fn multi_unavailable(doc: Option<&Document>, state: &AppState) -> Option<Str
 }
 
 /// The parameters of a multi-camera run started from the window: the method's defaults but
-/// for the five set on the Toolbox's tracking page, `split_touching` ("Separate touching
+/// for the six set on the Toolbox's tracking page, `split_touching` ("Separate touching
 /// dots", ledger U169), `stat_links`, `distance_placement` and `keep_dot_rule` (ledger U170;
-/// A224, A225, A221 rule (b)) and `consensus_shift` (ledger U179, A228), taken from `state`
+/// A224, A225, A221 rule (b)), `consensus_shift` (ledger U179, A228) and `joined_shapes` (ledger U192,
+/// A235), taken from `state`
 /// (the page writes them each frame). The only
 /// place the window makes `MultiTrackParams`; the other kinds do not read them.
 #[must_use]
@@ -269,6 +270,7 @@ pub fn multi_params(state: &AppState) -> xma_vision::joint_tracking::MultiTrackP
         distance_placement: state.multi_distance_placement,
         keep_dot_rule: state.multi_keep_dot_rule,
         consensus_shift: state.multi_consensus_shift,
+        joined_shapes: state.multi_joined_shapes,
         ..xma_vision::joint_tracking::MultiTrackParams::default()
     }
 }

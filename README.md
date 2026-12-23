@@ -9,7 +9,7 @@ is a rewrite in Rust of [XMALab](https://github.com/XROMMPackages/xmalab), keeps
 XMALab 3's layout and workflow, and opens and saves the same project files
 (`.xma`), so XMALab 3 can open projects saved here and the other way round.
 
-**Status: 0.1.0, an early release.** Everything XMALab 3 does in daily use is
+**Status: 0.2.0, an early release.** Everything XMALab 3 does in daily use is
 there, apart from a few exports. Calibration, undistortion, tracking and
 editing have been checked against XMALab 3 on real data, but the program has
 had little use on real projects yet, and the Windows and macOS builds have not

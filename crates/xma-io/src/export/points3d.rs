@@ -16,6 +16,7 @@ use super::{
     export_frames, g, marker_export_name, padded,
 };
 use crate::cfmt::{MISSING_NAN, format_qt_number};
+use crate::cparse::csv_label;
 
 /// A marker's 3D points and 3D statuses, one entry per frame.
 pub type MarkerSeries = (Vec<Point3>, Vec<MarkerStatus>);
@@ -38,7 +39,8 @@ pub struct Points3dOptions {
     /// which writes every frame and no frame column).
     pub frames: Option<FrameRange>,
     /// Which faults of XMALab 3 to reproduce: [`CppCompat::export_details`] (ledger F25:
-    /// file names with an empty description, line ends without markers) and
+    /// file names with an empty description, line ends without markers; ledger F96: names
+    /// with a comma, a quote or a line break not quoted) and
     /// [`CppCompat::filter_cutoff_single_pass`] (ledger A7: the filter's cutoff is not
     /// corrected for the two passes). Default: fixed.
     pub compat: CppCompat,
@@ -185,13 +187,13 @@ fn header_name(trial: &Trial, marker: usize, filter_frequency: f64) -> String {
     name
 }
 
-fn header_triple(out: &mut String, name: &str) {
+/// `<name>_X,<name>_Y,<name>_Z`, quoted where needed ([`csv_label`]).
+fn header_triple(out: &mut String, name: &str, compat: CppCompat) {
     for (k, axis) in ["_X", "_Y", "_Z"].iter().enumerate() {
         if k > 0 {
             out.push(',');
         }
-        out.push_str(name);
-        out.push_str(axis);
+        out.push_str(&csv_label(&format!("{name}{axis}"), compat.export_details));
     }
 }
 
@@ -240,7 +242,11 @@ pub fn points_3d_file(
             out.push_str("Frame,");
         }
         for (k, &i) in markers.iter().enumerate() {
-            header_triple(&mut out, &header_name(trial, i, opts.filter_frequency));
+            header_triple(
+                &mut out,
+                &header_name(trial, i, opts.filter_frequency),
+                opts.compat,
+            );
             out.push(if k != markers.len() - 1 { ',' } else { '\n' });
         }
     }
@@ -285,7 +291,11 @@ fn marker_file_text(
         if opts.frames.is_some() {
             out.push_str("Frame,");
         }
-        header_triple(&mut out, &header_name(trial, marker, opts.filter_frequency));
+        header_triple(
+            &mut out,
+            &header_name(trial, marker, opts.filter_frequency),
+            opts.compat,
+        );
         out.push('\n');
     }
     for f in export_frames(opts.frames, trial.n_frames) {

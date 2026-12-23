@@ -37,16 +37,20 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
-use xma_model::{FitError, MarkerStatus, Point3, Pose, RigidBody, Trial, VirtualPointSource};
+use xma_model::{
+    FitError, MarkerStatus, Point3, Pose, RigidBody, Trial, Vector3, VirtualPointSource,
+};
 use xma_vision::camera::RigidTransform;
 use xma_vision::filter::{
     ButterworthLowPass, CutoffCorrection, FILTER_ORDER, can_filter, filter_run, runs,
 };
+use xma_vision::pose_filter::filter_poses;
 use xma_vision::pose_refine::{RefineCamera, refine_pose, refinement_observations};
 use xma_vision::rigid::{
-    MarkerFrame, PoseCamera, PoseErrors, PoseSettings, RigidBodyFrame, View, VirtualPointFrame,
-    body_to_world, compute_pose as vision_compute_pose, fit_rigid_transform,
-    make_rotations_continuous as vision_make_rotations_continuous, pose_errors,
+    MarkerFrame, PoseCamera, PoseErrors, PoseSettings, RigidBodyFrame, RigidCompat, View,
+    VirtualPointFrame, body_to_world, compute_pose as vision_compute_pose, fit_rigid_transform,
+    make_rotations_continuous as vision_make_rotations_continuous, make_rotations_nearest,
+    pose_errors,
 };
 
 /// Everything the rigid-body step reads besides the trial. Immutable during an update; the
@@ -583,15 +587,26 @@ pub fn refine_again(
     true
 }
 
+/// The continuity step on a series of rotation vectors: each written with the number of
+/// turns nearest to the one before it ([`make_rotations_nearest`]), or XMALab 3's 150 degree
+/// rule ([`xma_vision::rigid::make_rotations_continuous`]) with
+/// [`RigidCompat::rotations_continued_by_angle`] (ledger A229).
+pub(crate) fn continue_series(compat: RigidCompat, rotations: &mut [Vector3], valid: &[bool]) {
+    if compat.rotations_continued_by_angle {
+        vision_make_rotations_continuous(rotations, valid);
+    } else {
+        make_rotations_nearest(rotations, valid);
+    }
+}
+
 /// Ported from core/RigidBody.cpp, RigidBody::makeRotationsContinous (`:1594-1613`), on
-/// frames `0..n_frames` of the raw poses (through
-/// [`xma_vision::rigid::make_rotations_continuous`]).
-pub fn make_rotations_continuous(trial: &mut Trial, body: usize) {
+/// frames `0..n_frames` of the raw poses, with the rule of the mode (`continue_series`).
+pub fn make_rotations_continuous(ctx: &PoseContext, trial: &mut Trial, body: usize) {
     let n = trial.n_frames;
     let rb = std::sync::Arc::make_mut(&mut trial.rigid_bodies[body]);
     rb.grow_to(n);
     let mut rotations: Vec<_> = rb.raw.poses[..n].iter().map(|p| p.rotation).collect();
-    vision_make_rotations_continuous(&mut rotations, &rb.raw.valid[..n]);
+    continue_series(ctx.settings.compat, &mut rotations, &rb.raw.valid[..n]);
     for (p, r) in rb.raw.poses[..n].iter_mut().zip(rotations) {
         p.rotation = r;
     }
@@ -623,7 +638,7 @@ pub fn recompute_transformations(ctx: &PoseContext, trial: &mut Trial, body: usi
         states.write(trial);
         cycle |= states.cycle;
     }
-    make_rotations_continuous(trial, body);
+    make_rotations_continuous(ctx, trial, body);
     cycle
 }
 
@@ -693,9 +708,11 @@ pub fn filter_marker(
 ///
 /// Pose mode (`Filter3DPoints` off): every `poseFiltered` is cleared; unless the cutoff is
 /// refused, every run of frames with `poseComputed` is copied (12 frames or fewer, ledger
-/// A8) or filtered component by component, tx, ty, tz and the three Rodrigues components
-/// (ledger A9), and its frames get `poseFiltered = 1`. Frames outside the runs keep their
-/// old filtered pose.
+/// A8) or filtered, and its frames get `poseFiltered = 1`. Frames outside the runs keep their
+/// old filtered pose. The filter works on the rotation as a unit quaternion and on the path of
+/// the body's centre ([`filter_poses`], ledger A234; the centre is `body_centre`). With
+/// [`RigidCompat::poses_filtered_as_vectors`] it works component by component, on tx, ty, tz
+/// and the three Rodrigues components, as the C++ does (ledger A9).
 ///
 /// `Filter3DPoints` mode ([`filter_3d_points`]): the markers and virtual points are filtered
 /// and the pose refitted per frame (ledger A32).
@@ -713,6 +730,7 @@ pub fn filter_transformations(ctx: &PoseContext, trial: &mut Trial, body: usize)
         let cutoff = body_cutoff(trial, &trial.rigid_bodies[body]);
         let speed = trial.recording_speed;
         let rb = std::sync::Arc::make_mut(&mut trial.rigid_bodies[body]);
+        let centre = body_centre(rb);
         for v in &mut rb.filtered.valid[..n] {
             *v = false;
         }
@@ -721,6 +739,15 @@ pub fn filter_transformations(ctx: &PoseContext, trial: &mut Trial, body: usize)
                 ButterworthLowPass::zero_phase(FILTER_ORDER, cutoff, speed, ctx.filter_correction);
             for run in runs(&rb.raw.valid[..n]) {
                 let raw = &rb.raw.poses[run.clone()];
+                if !ctx.settings.compat.poses_filtered_as_vectors {
+                    let raw: Vec<RigidTransform> = raw.iter().map(to_transform).collect();
+                    let filtered = filter_poses(&filter, &raw, centre);
+                    for (f, p) in run.zip(&filtered) {
+                        rb.filtered.poses[f] = to_pose(p);
+                        rb.filtered.valid[f] = true;
+                    }
+                    continue;
+                }
                 let component = |get: &dyn Fn(&Pose) -> f64| -> Vec<f64> {
                     filter_run(&filter, &raw.iter().map(get).collect::<Vec<_>>())
                 };
@@ -739,6 +766,24 @@ pub fn filter_transformations(ctx: &PoseContext, trial: &mut Trial, body: usize)
     }
     update_filtered_errors(ctx, trial, body);
     cycle
+}
+
+/// The point of the body whose path the pose filter smooths ([`filter_poses`]), in reference
+/// coordinates: the mean of the body's reference points, without those that are not finite;
+/// of its virtual points' when it has none; else the origin.
+fn body_centre(rb: &RigidBody) -> Point3 {
+    let mean = |points: &mut dyn Iterator<Item = Point3>| -> Option<Point3> {
+        let mut sum = Vector3::zeros();
+        let mut n = 0.0;
+        for p in points.filter(|p| p.coords.iter().all(|v| v.is_finite())) {
+            sum += p.coords;
+            n += 1.0;
+        }
+        (n > 0.0).then(|| Point3::from(sum / n))
+    };
+    mean(&mut rb.reference_points.iter().copied())
+        .or_else(|| mean(&mut rb.virtual_points.iter().map(|v| v.reference)))
+        .unwrap_or_else(Point3::origin)
 }
 
 /// `updateError(frame, true)` for every frame `0..n_frames`.
@@ -791,7 +836,7 @@ fn update_filtered_errors(ctx: &PoseContext, trial: &mut Trial, body: usize) {
 ///    positions: with 3 or more, the filtered pose and `poseFiltered = true`; otherwise
 ///    `poseFiltered = false` and the filtered pose is left as it was. No 2D fallback, EPnP
 ///    or refinement;
-/// 4. the 150 degree continuity rule on the filtered rotation vectors.
+/// 4. the continuity step on the filtered rotation vectors (`continue_series`).
 fn filter_3d_points(ctx: &PoseContext, trial: &mut Trial, body: usize) -> bool {
     let n = trial.n_frames;
     let speed = trial.recording_speed;
@@ -889,7 +934,7 @@ fn filter_3d_points(ctx: &PoseContext, trial: &mut Trial, body: usize) -> bool {
 
     // 4. Continuity on the filtered rotations.
     let mut rotations: Vec<_> = rb.filtered.poses[..n].iter().map(|p| p.rotation).collect();
-    vision_make_rotations_continuous(&mut rotations, &rb.filtered.valid[..n]);
+    continue_series(ctx.settings.compat, &mut rotations, &rb.filtered.valid[..n]);
     for (p, r) in rb.filtered.poses[..n].iter_mut().zip(rotations) {
         p.rotation = r;
     }
@@ -1342,6 +1387,24 @@ pub(crate) mod tests {
         assert!(pose_residual(&rb.filtered.poses[2], 2, &[4, 5]) < 1e-2);
     }
 
+    /// The centre is the mean of the reference points that are finite, else of the virtual
+    /// points', else the origin.
+    #[test]
+    fn the_centre_of_a_body() {
+        let mut rb = RigidBody::new(1);
+        assert_eq!(body_centre(&rb), Point3::origin());
+        rb.virtual_points = vec![virtual_to(0), virtual_to(0), virtual_to(0)];
+        rb.virtual_points[0].reference = Point3::new(1.0, 2.0, 3.0);
+        rb.virtual_points[1].reference = Point3::new(3.0, 2.0, 5.0);
+        rb.virtual_points[2].reference = Point3::new(f64::INFINITY, 0.0, 0.0);
+        assert_eq!(body_centre(&rb), Point3::new(2.0, 2.0, 4.0));
+        rb.reference_points = vec![Point3::new(0.0, f64::NAN, 0.0)];
+        assert_eq!(body_centre(&rb), Point3::new(2.0, 2.0, 4.0));
+        rb.reference_points.push(Point3::new(7.0, 8.0, 9.0));
+        rb.reference_points.push(Point3::new(9.0, 8.0, 7.0));
+        assert_eq!(body_centre(&rb), Point3::new(8.0, 8.0, 8.0));
+    }
+
     #[test]
     fn filter_marker_keeps_placeholders_outside_runs() {
         let n = 20;
@@ -1382,7 +1445,6 @@ pub(crate) mod tests {
         let (mut ctx, mut t) = filter_trial(40, 100.0, 10.0);
         for correction in [CutoffCorrection::BothPasses, CutoffCorrection::SinglePass] {
             ctx.filter_correction = correction;
-            filter_transformations(&ctx, &mut t, 0);
             let filter = match correction {
                 CutoffCorrection::BothPasses => {
                     let d = xma_vision::filter::design_cutoff(4, 10.0, 100.0, correction);
@@ -1391,6 +1453,19 @@ pub(crate) mod tests {
                 }
                 CutoffCorrection::SinglePass => ButterworthLowPass::new(FILTER_ORDER, 10.0, 100.0),
             };
+            ctx.settings.compat.poses_filtered_as_vectors = false;
+            filter_transformations(&ctx, &mut t, 0);
+            let rb = &t.rigid_bodies[0];
+            let raw: Vec<RigidTransform> = rb.raw.poses[..40].iter().map(to_transform).collect();
+            let want: Vec<Pose> = filter_poses(&filter, &raw, body_centre(rb))
+                .iter()
+                .map(to_pose)
+                .collect();
+            assert_eq!(rb.filtered.poses[..40], want, "{correction:?}");
+
+            // Component by component, as XMALab 3 filters a pose (ledger A234).
+            ctx.settings.compat.poses_filtered_as_vectors = true;
+            filter_transformations(&ctx, &mut t, 0);
             let rb = &t.rigid_bodies[0];
             let tx: Vec<f64> = rb.raw.poses[..40]
                 .iter()

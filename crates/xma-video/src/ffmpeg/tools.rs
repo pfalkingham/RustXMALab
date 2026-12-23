@@ -1,7 +1,7 @@
 //! Finding and starting the `ffmpeg` and `ffprobe` executables.
 
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -134,16 +134,50 @@ pub(crate) fn run_capture(
         .map_err(|e| start_error(program, e))
 }
 
+/// What ffmpeg writes for `EIO` (on Linux and macOS, and on Windows) and for `ESTALE` (a network
+/// share that was away and is back: Linux, macOS). Windows' C library has no number of its own
+/// for the errors of a lost share (`ERROR_NETNAME_DELETED` and its like) and gives `EINVAL`.
+const IO_ERRORS: &[&str] = &[
+    "Input/output error",
+    "I/O error",
+    "Stale file handle",
+    "Stale NFS file handle",
+    #[cfg(windows)]
+    "Error during demuxing: Invalid argument",
+];
+
+/// The input/output error of a run of ffmpeg or ffprobe over `path` that failed because the
+/// file could not be read (a disk or a network share that went away) and not because of what
+/// the file holds; `text` is what the program wrote. `None` for any other failure.
+pub(crate) fn lost_file(path: &Path, text: &str) -> Option<VideoError> {
+    let source = match std::fs::File::open(path) {
+        Err(e) => e,
+        Ok(_) if IO_ERRORS.iter().any(|e| text.contains(e)) => {
+            std::io::Error::other(text.trim().to_string())
+        }
+        Ok(_) => return None,
+    };
+    Some(VideoError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 /// A running child process whose stderr is collected on a thread.
 pub(crate) struct Running {
     pub child: Child,
-    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<String>>,
     stderr_thread: Option<JoinHandle<()>>,
 }
 
 impl Running {
-    /// Starts `program` with stdout piped and stderr collected.
-    pub fn spawn(program: &Path, args: &[OsString]) -> Result<Running, VideoError> {
+    /// Starts `program` with stdout piped. Each line it writes to stderr is given to
+    /// `on_line`; what that returns is collected ([`Running::finish`]).
+    pub fn spawn(
+        program: &Path,
+        args: &[OsString],
+        mut on_line: impl FnMut(&str) -> Option<String> + Send + 'static,
+    ) -> Result<Running, VideoError> {
         let mut child = command(program)
             .args(args)
             .stdin(Stdio::null())
@@ -151,20 +185,27 @@ impl Running {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| start_error(program, e))?;
-        let stderr = Arc::new(Mutex::new(Vec::new()));
-        let stderr_thread = child.stderr.take().map(|mut pipe| {
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let stderr_thread = child.stderr.take().map(|pipe| {
             let sink = Arc::clone(&stderr);
             std::thread::Builder::new()
                 .name("ffmpeg-stderr".to_string())
                 .spawn(move || {
-                    let mut buf = [0u8; 4096];
-                    while let Ok(n) = pipe.read(&mut buf) {
-                        if n == 0 {
-                            break;
-                        }
+                    let mut pipe = BufReader::new(pipe);
+                    let mut line = Vec::new();
+                    // A line longer than the limit is taken in parts.
+                    while let Ok(1..) = (&mut pipe)
+                        .take(STDERR_LIMIT as u64)
+                        .read_until(b'\n', &mut line)
+                    {
+                        let kept = on_line(&String::from_utf8_lossy(&line));
+                        line.clear();
+                        let Some(kept) = kept else { continue };
                         let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
-                        let room = STDERR_LIMIT.saturating_sub(s.len());
-                        s.extend_from_slice(&buf[..n.min(room)]);
+                        if s.len() + kept.len() < STDERR_LIMIT {
+                            s.push_str(kept.trim_end());
+                            s.push('\n');
+                        }
                     }
                 })
                 .expect("spawning a thread")
@@ -184,7 +225,7 @@ impl Running {
             let _ = t.join();
         }
         let err = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
-        let err = String::from_utf8_lossy(&err).trim().to_string();
+        let err = err.trim();
         let status = match status {
             Ok(s) => s.to_string(),
             Err(e) => e.to_string(),
@@ -209,5 +250,33 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disk_that_went_away_is_told_from_damage() {
+        // A file that is there again when it is looked at.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        for text in [
+            "[in#0/avi @ 0x5] Error during demuxing: Input/output error",
+            "[in#0/avi @ 0x5] Error during demuxing: Stale file handle",
+            "x.avi: Stale NFS file handle",
+        ] {
+            assert!(
+                matches!(lost_file(&path, text), Some(VideoError::Io { .. })),
+                "{text}"
+            );
+        }
+        for text in [
+            "",
+            "Error during demuxing: Invalid data found when processing input",
+        ] {
+            assert!(lost_file(&path, text).is_none(), "{text}");
+        }
+        assert!(lost_file(Path::new("no such file.avi"), "").is_some());
     }
 }

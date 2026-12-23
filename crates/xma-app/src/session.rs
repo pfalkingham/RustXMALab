@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 use xma_engine::{Document, OpenOptions};
 
 use crate::jobs::{JobHandle, Jobs, Polled, Worker};
+use crate::saving::{FileStamp, OwnCopy};
 
 /// Where a camera's video files were found after loading.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,10 +90,19 @@ pub struct LoadResult {
     pub messages: Vec<String>,
 }
 
+/// The files a load read, as they were when it did (`crate::saving`).
+#[derive(Clone, Debug, Default)]
+pub struct FilesRead {
+    /// The project's file; `None` when there is none (or it cannot be read).
+    pub project: Option<FileStamp>,
+    /// The recovery copy opened in its place.
+    pub recovery: Option<OwnCopy>,
+}
+
 /// What the loading worker sends: a project, or an XMA Portal project archive extracted
 /// for the New dataset dialog.
 enum Loaded {
-    Project(Box<LoadResult>),
+    Project(Box<LoadResult>, FilesRead),
     Portal(Box<PortalProjectResult>),
 }
 
@@ -100,16 +110,56 @@ enum Loaded {
 /// failed (the file's name and the message).
 pub type PortalProjectResult = Result<xma_engine::portal::ProjectImport, String>;
 
+/// What tells a trial from every other one this session may have held, for
+/// [`Session::video_stash`]. Its name does not: an import gives a trial "Trial 1" of one file
+/// the name that a "Trial 1" of another had before it was undone ("Trial 1 (2)").
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TrialKey {
+    pub name: String,
+    /// The project file it was imported from.
+    pub imported_from: Option<PathBuf>,
+    /// The first file of each camera, as stored.
+    pub files: Vec<Option<String>>,
+}
+
+impl TrialKey {
+    /// The keys of a document's trials, in order.
+    #[must_use]
+    pub fn of(doc: &Document) -> Vec<TrialKey> {
+        let trials = &doc.project().trials;
+        let sources = &doc.extras().trial_sources;
+        let aligned = sources.len() == trials.len();
+        trials
+            .iter()
+            .enumerate()
+            .map(|(i, t)| TrialKey {
+                name: t.name.clone(),
+                imported_from: (sources.get(i).filter(|_| aligned))
+                    .and_then(|s| s.imported_from.clone()),
+                files: t
+                    .videos
+                    .iter()
+                    .map(|v| v.filenames.first().cloned())
+                    .collect(),
+            })
+            .collect()
+    }
+}
+
 /// The open project and the load in progress.
 #[derive(Default)]
 pub struct Session {
     pub doc: Option<Document>,
     /// Where each trial camera's video is.
     pub videos: BTreeMap<(usize, usize), VideoLocation>,
-    /// Where the videos of trials no longer in the project were, by trial name and camera,
-    /// so that undoing a trial deletion finds them again (`crate::app` trials).
-    pub video_stash: BTreeMap<(String, usize), VideoLocation>,
+    /// Where the videos of trials no longer in the project were, by trial and camera, so that
+    /// undoing a trial deletion finds them again (`crate::app` trials).
+    pub video_stash: BTreeMap<(TrialKey, usize), VideoLocation>,
+    /// The key of each trial of the project as last shown, to which `videos` belongs.
+    pub trial_keys: Vec<TrialKey>,
     loading: Option<Worker<Loaded>>,
+    /// The files the last load read ([`Session::take_files_read`]).
+    files_read: Option<FilesRead>,
     /// The algorithm settings a project that stores none is opened with
     /// (`OpenOptions::base_settings`): this machine's defaults
     /// (`UiSettings::algorithm_base`), set by the application before each load.
@@ -143,6 +193,17 @@ impl Session {
         self.start_load_from(path, Source::File(read_from), jobs, disable_image_search);
     }
 
+    /// Starts loading the recovery copy of a dataset that was never saved: the document has
+    /// no file, and is marked as not saved.
+    pub fn start_load_untitled(
+        &mut self,
+        recovery: &Path,
+        jobs: &mut Jobs,
+        disable_image_search: bool,
+    ) {
+        self.start_load_from(recovery, Source::Untitled, jobs, disable_image_search);
+    }
+
     /// File > Open Dataset with different calibration (C62): starts loading the trials of
     /// `trials` with the calibration of `calibration` on the worker thread
     /// (`Document::open_with_different_calibration`), with the progress job "Load dataset
@@ -169,9 +230,11 @@ impl Session {
         jobs: &mut Jobs,
         disable_image_search: bool,
     ) {
+        let untitled = matches!(source, Source::Untitled);
         let (read_from, calibration) = match source {
             Source::File(r) => (r.map(Path::to_path_buf), None),
             Source::Calibration(c) => (None, Some(c.to_path_buf())),
+            Source::Untitled => (Some(path.to_path_buf()), None),
         };
         let job = jobs.start(format!("Load dataset {}", path.display()), false);
         let path = path.to_path_buf();
@@ -184,14 +247,15 @@ impl Session {
             {
                 return Loaded::Portal(Box::new(r));
             }
-            let res = load_worker(
+            let (res, files) = load_worker(
                 &path,
                 read_from.as_deref(),
                 calibration.as_deref(),
+                untitled,
                 disable_image_search,
                 base,
             );
-            Loaded::Project(Box::new(res))
+            Loaded::Project(Box::new(res), files)
         });
         self.loading = Some(match spawn {
             Ok(w) => w,
@@ -199,13 +263,16 @@ impl Session {
                 jobs.finish(job.id());
                 Worker::ready(
                     job,
-                    Loaded::Project(Box::new(LoadResult {
-                        path: PathBuf::new(),
-                        result: Err(format!("Cannot start the loading thread: {e}")),
-                        videos: BTreeMap::new(),
-                        missing: Vec::new(),
-                        messages: Vec::new(),
-                    })),
+                    Loaded::Project(
+                        Box::new(LoadResult {
+                            path: PathBuf::new(),
+                            result: Err(format!("Cannot start the loading thread: {e}")),
+                            videos: BTreeMap::new(),
+                            missing: Vec::new(),
+                            messages: Vec::new(),
+                        }),
+                        FilesRead::default(),
+                    ),
                 )
             }
         });
@@ -219,13 +286,15 @@ impl Session {
         disable_image_search: bool,
     ) -> LoadResult {
         let job = jobs.start(format!("Load dataset {}", path.display()), false);
-        let r = load_worker(
+        let (r, files) = load_worker(
             path,
             None,
             None,
+            false,
             disable_image_search,
             self.base_settings.clone(),
         );
+        self.files_read = Some(files);
         jobs.finish(job.id());
         r
     }
@@ -237,7 +306,10 @@ impl Session {
             self.loading = None;
         }
         match polled {
-            Polled::Done(Loaded::Project(r)) => Some(*r),
+            Polled::Done(Loaded::Project(r, files)) => {
+                self.files_read = Some(files);
+                Some(*r)
+            }
             Polled::Done(Loaded::Portal(r)) => {
                 self.portal_project = Some(*r);
                 None
@@ -253,6 +325,11 @@ impl Session {
         }
     }
 
+    /// The files the last load read, once.
+    pub fn take_files_read(&mut self) -> Option<FilesRead> {
+        self.files_read.take()
+    }
+
     /// The XMA Portal project archive the last load found instead of a project, once.
     pub fn take_portal_project(&mut self) -> Option<PortalProjectResult> {
         self.portal_project.take()
@@ -263,6 +340,7 @@ impl Session {
         self.doc = None;
         self.videos.clear();
         self.video_stash.clear();
+        self.trial_keys.clear();
     }
 
     /// The files of a trial camera's video, with any replacement folder or file applied.
@@ -354,6 +432,8 @@ pub fn project_name(p: &Path) -> String {
 /// file with another file's calibration.
 enum Source<'a> {
     File(Option<&'a Path>),
+    /// The file is the recovery copy of a dataset never saved.
+    Untitled,
     Calibration(&'a Path),
 }
 
@@ -392,22 +472,45 @@ fn load_worker(
     path: &Path,
     read_from: Option<&Path>,
     calibration: Option<&Path>,
+    untitled: bool,
     disable_image_search: bool,
     base_settings: xma_model::AlgorithmSettings,
-) -> LoadResult {
+) -> (LoadResult, FilesRead) {
+    // Before they are read: a file replaced in between is then asked about once too often
+    // when it is saved, not once too little.
+    let files = FilesRead {
+        project: (!untitled).then(|| FileStamp::read(path).ok()).flatten(),
+        recovery: read_from.and_then(|r| {
+            Some(OwnCopy {
+                path: r.to_path_buf(),
+                stamp: FileStamp::read(r).ok()?,
+            })
+        }),
+    };
     let options = OpenOptions {
         base_settings,
+        disable_image_search,
         ..OpenOptions::default()
     };
     let opened = match calibration {
         Some(c) => {
             Document::open_with_different_calibration(c, path, &options).map_err(|e| e.to_string())
         }
+        // As `Document::open_with`, without the file as the document's own.
+        None if untitled => xma_engine::read_project(path, &options)
+            .map(|loaded| {
+                let mut doc = Document::from_loaded(loaded);
+                doc.update_after_load();
+                doc
+            })
+            .map_err(|e| e.to_string()),
         None => Document::open_with(read_from.unwrap_or(path), &options).map_err(|e| e.to_string()),
     };
     let result = opened.map(|mut doc| {
         if read_from.is_some() {
-            doc.set_path(path);
+            if !untitled {
+                doc.set_path(path);
+            }
             doc.mark_unsaved();
         }
         doc
@@ -423,26 +526,24 @@ fn load_worker(
     {
         check_trial_image_paths(doc, path, &mut videos, &mut missing, &mut messages);
     }
-    LoadResult {
+    let loaded = LoadResult {
         path: path.to_path_buf(),
         result,
         videos,
         missing,
         messages,
-    }
+    };
+    (loaded, files)
 }
 
 /// Ported from littleHelper::adjustPathToOS (core/HelperFunctions.cpp): both separators
 /// become the platform's. The engine's function, which every reader of stored paths uses.
 pub use xma_engine::adjust_path_to_os;
 
-fn file_name_of(f: &str) -> String {
-    let f = adjust_path_to_os(f);
-    Path::new(&f)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or(f)
-}
+/// The search for a video beside the project, which the engine's reader also uses for a
+/// trial without a frame count (ledger F91).
+pub use xma_engine::find_file_recursive;
+use xma_engine::stored_file_name as file_name_of;
 
 /// Ported from ui/MainWindow.cpp, MainWindow::checkTrialImagePaths (see the module
 /// documentation). Relative stored paths are taken relative to the project's folder.
@@ -499,32 +600,6 @@ pub fn check_trial_image_paths(
             }
         }
     }
-}
-
-/// Ported from ui/MainWindow.cpp, `listFiles`: depth-first search of `dir` for an entry
-/// named `name`; returns the folder that holds the first one found. Entries are visited in
-/// name order ignoring case (`QDir`'s default sort), files and folders together.
-#[must_use]
-pub fn find_file_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .collect();
-    entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
-    for e in entries {
-        let path = e.path();
-        if e.file_name().to_string_lossy() == name {
-            return Some(dir.to_path_buf());
-        }
-        // Symbolic links to folders are not followed (QDir lists them, but following them
-        // could loop).
-        if e.file_type().is_ok_and(|t| t.is_dir())
-            && let Some(found) = find_file_recursive(&path, name)
-        {
-            return Some(found);
-        }
-    }
-    None
 }
 
 #[cfg(test)]

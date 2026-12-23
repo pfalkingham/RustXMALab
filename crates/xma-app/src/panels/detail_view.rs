@@ -262,6 +262,8 @@ fn camera_detail(ui: &mut egui::Ui, cx: &mut Cx<'_>, c: usize, follow: bool) {
     if cx.state.workspace == Workspace::MarkerTracking {
         crate::camera_view::overlay_tracking::draw(&painter, &out.transform, cx, c, true);
     }
+    // The picture is another frame's still: no point is set on it.
+    let waiting = crate::camera_view::loading(ui, cx, c, out.response.rect);
     for e in &out.events {
         if let ImageViewEvent::Pressed { .. } | ImageViewEvent::DoubleClicked { .. } = e {
             // GLCameraView::mousePressEvent: any press makes the camera active.
@@ -276,11 +278,12 @@ fn camera_detail(ui: &mut egui::Ui, cx: &mut Cx<'_>, c: usize, follow: bool) {
         } = *e
         {
             match crate::tracking_ui::click(doc, cx.state, c, (pos.x, pos.y), modifiers, true) {
-                crate::tracking_ui::ClickOutcome::Request(r) => cx.request(r),
+                crate::tracking_ui::ClickOutcome::Request(r) if !waiting => cx.request(r),
                 crate::tracking_ui::ClickOutcome::Select(m) => {
                     cx.change(|s| s.select_marker(Some(m)));
                 }
-                crate::tracking_ui::ClickOutcome::Nothing => {}
+                crate::tracking_ui::ClickOutcome::Request(_)
+                | crate::tracking_ui::ClickOutcome::Nothing => {}
             }
         }
     }

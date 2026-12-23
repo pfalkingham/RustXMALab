@@ -98,15 +98,22 @@ pub struct OpenOptions {
     /// one fixed; [`CppCompat::XMALAB3`] for the C++ behaviour. The document keeps it
     /// ([`Document::compat`]).
     pub compat: CppCompat,
+    /// "Disable searching and relinking for images when they are not found at startup"
+    /// (XMALab's `DisableImageSearch`): the video of a trial without a stored frame count is
+    /// then not looked for beside the project either (ledger F91).
+    pub disable_image_search: bool,
 }
 
 /// Reads a project file the one way the engine reads one: with the C++ test of whether a
 /// rigid body's mesh loads ([`mesh_opens`], ledger F18) and the settings of `options`, of
 /// which loading itself reads `DefaultMarkerThreshold` (ledger F19). A trial that stores no
 /// frame count or recording speed (`nbImages`, `recordingSpeed`: XMALab project files of
-/// about 2015) takes them from its first camera's video, as `core/Trial.cpp` does
-/// ([`crate::load_sizes::video_info`]); when that video cannot be opened it gets 0 with a
-/// warning.
+/// about 2015) takes them from its first camera's video, as `core/Trial.cpp` does. A video
+/// that is not where the project says is looked for beside the project, and believed when it
+/// is as long as the trial's marker files; otherwise the rows of those files are the frame
+/// count. Without marker files the video found is used, with a warning unless the trial's
+/// end frame confirms it; without either the count is 0, with a warning (ledger F91;
+/// [`crate::load_sizes`]).
 ///
 /// Every caller that opens a project goes through this function (or [`Document::open`]).
 ///
@@ -114,11 +121,15 @@ pub struct OpenOptions {
 /// When the file cannot be read, or an override is refused.
 pub fn read_project(path: &Path, options: &OpenOptions) -> Result<LoadedProject, ReadError> {
     let probe = |p: &str| mesh_opens(p);
-    let dir = path.parent();
     let compat = options.compat;
-    let video = |v: &xma_model::VideoSource| crate::load_sizes::video_info(v, dir, compat);
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let video =
+        |v: &xma_model::VideoSource| crate::load_sizes::video_info(v, full.parent(), compat);
+    let find = |v: &xma_model::VideoSource| crate::load_sizes::find_video(v, full.parent(), compat);
+    let search = !compat.frame_count_from_stored_path_only && !options.disable_image_search;
     let read = ReadOptions {
         video_info: Some(&video),
+        find_video: search.then_some(&find),
         mesh_loads: Some(&probe),
         base_settings: options.base_settings.clone(),
         overrides: options.overrides.clone(),
@@ -580,6 +591,7 @@ impl Document {
         let loaded = read_project(path, options)?;
         let mut doc = Document::from_loaded(loaded);
         doc.path = Some(path.to_path_buf());
+        doc.session.disable_image_search = options.disable_image_search;
         doc.update_after_load();
         Ok(doc)
     }
@@ -831,12 +843,12 @@ impl Document {
         let mut cycle = false;
         if by_body {
             for &body in bodies {
-                rigid_bodies::make_rotations_continuous(t, body);
+                rigid_bodies::make_rotations_continuous(&ctx, t, body);
                 cycle |= rigid_bodies::filter_transformations(&ctx, t, body);
             }
         } else {
             for &body in bodies {
-                rigid_bodies::make_rotations_continuous(t, body);
+                rigid_bodies::make_rotations_continuous(&ctx, t, body);
             }
             for &body in bodies {
                 cycle |= rigid_bodies::filter_transformations(&ctx, t, body);
@@ -851,19 +863,19 @@ impl Document {
     /// update gives. Returns whether a cycle of virtual points was met.
     ///
     /// Not a step of XMALab; it keeps the rule of `makeRotationsContinous`
-    /// (core/RigidBody.cpp, `:1594-1613`, through
-    /// [`xma_vision::rigid::make_rotations_continuous`]) on a series edited frame by frame.
-    /// That step replaces a rotation vector `r` by the same rotation `-r / |r| * (2π - |r|)`
-    /// when it turns more than 150 degrees from the frame before, frame after frame, so the
-    /// stored rotation of the next frame may be such a replacement made against the old
-    /// value of this one. Running the whole step again over the stored series would replace
-    /// it a second time, which neither gives back the update's vector bit for bit nor makes
-    /// the same decision when the two frames are between 30 and 150 degrees apart. So the
-    /// rule is applied at this frame, then each later frame with a pose is recomputed
-    /// (giving the update's own rotation) and the rule applied, until a frame comes out as
-    /// it is stored, or a frame without a pose (whose successor the rule does not compare);
-    /// from there on the stored series is the update's. Usually one later frame is
-    /// recomputed, or none.
+    /// (core/RigidBody.cpp, `:1594-1613`, through `rigid_bodies::continue_series`, which has
+    /// the mode's rule, ledger A229) on a series edited frame by frame. That step replaces a
+    /// rotation vector `r` by the same rotation written with another number of turns
+    /// (XMALab 3: `-r / |r| * (2π - |r|)`) when the frame before calls for it, frame after
+    /// frame, so the stored rotation of the next frame may be such a replacement made
+    /// against the old value of this one. Running the whole step again over the stored
+    /// series would replace it a second time, which does not give back the update's vector
+    /// bit for bit, and with XMALab 3's rule does not make the same decision when the two
+    /// frames are between 30 and 150 degrees apart. So the rule is applied at this frame,
+    /// then each later frame with a pose is recomputed (giving the update's own rotation)
+    /// and the rule applied, until a frame comes out as it is stored, or a frame without a
+    /// pose (whose successor the rule does not compare); from there on the stored series is
+    /// the update's. Usually one later frame is recomputed, or none.
     pub(crate) fn continue_rotations(&mut self, trial: usize, body: usize, frame: usize) -> bool {
         let mut cycle = false;
         let mut i = frame;
@@ -897,7 +909,7 @@ impl Document {
             if i > 0 {
                 let mut pair = [rb.raw.poses[i - 1].rotation, rb.raw.poses[i].rotation];
                 let valid = [rb.raw.valid[i - 1], rb.raw.valid[i]];
-                xma_vision::rigid::make_rotations_continuous(&mut pair, &valid);
+                rigid_bodies::continue_series(rigid_compat(self.compat), &mut pair, &valid);
                 rb.raw.poses[i].rotation = pair[1];
             }
             if old == Some(rb.raw.poses[i].rotation) {
@@ -1181,25 +1193,26 @@ impl Document {
 
     /// True when, in the trial's present state, running [`Document::finalize_trial`] a second
     /// time right after the first changes nothing, so that a repeated queue entry may be
-    /// skipped. Not a port: an optimisation of the finalize of `ThreadScheduler` (N10).
+    /// skipped. Not a port: an optimisation of the finalize of `ThreadScheduler` (N10), for
+    /// the default mode only (it relies on that mode's continuity step).
     ///
     /// The finalize is the continuity step on every body's raw rotations, then the filter
     /// (which writes only the filtered poses and errors, from the raw poses and the
-    /// markers), then the trial's flags. The continuity step replaces a rotation `r` that
-    /// turns more than 150 degrees from the (already replaced) one before it by
-    /// `-r / |r| * (2π - |r|)`: for `|r| < 2π` that turns it to within 30 degrees, so a
-    /// second pass replaces nothing (and `|r| = 2π` gives a zero vector, which no test
-    /// replaces); for `|r| > 2π` the replacement keeps the direction and a second pass
-    /// replaces it again. So no raw rotation of a body may be longer than just under 2π
-    /// (or not finite). With `Filter3DPoints`, a virtual point driven by another body
+    /// markers), then the trial's flags. The continuity step
+    /// ([`xma_vision::rigid::make_rotations_nearest`], ledger A229) writes a rotation with
+    /// the number of turns nearest to the (already written) one before it and leaves one
+    /// that is nearest already exactly as it is, so a second pass replaces nothing, as long
+    /// as rounding stays below its margin: that holds for vectors up to 1e7 long, and the
+    /// step lengthens a series by at most half a turn a frame. So no raw rotation of a body
+    /// may be longer than that leaves (or not finite), which no computed rotation is. With
+    /// `Filter3DPoints`, a virtual point driven by another body
     /// computes that body where its flag is clear and stores the pose, after that body's
     /// continuity step; a second finalize would then differ, so no body may have one.
     fn finalize_repeat_is_noop(&self, trial: usize) -> bool {
-        /// Just under 2π, so that rounding in the norm cannot matter.
-        const LONGEST: f64 = std::f64::consts::TAU - 1e-4;
         let Some(t) = self.project.trials.get(trial) else {
             return false;
         };
+        let longest = 1e7 - std::f64::consts::PI * t.n_frames as f64;
         let virtual_from_body = || {
             t.rigid_bodies.iter().any(|b| {
                 b.virtual_points
@@ -1213,7 +1226,7 @@ impl Document {
         t.rigid_bodies.iter().all(|b| {
             b.raw.poses.iter().all(|p| {
                 let r = p.rotation;
-                (r.x * r.x + r.y * r.y + r.z * r.z).sqrt() <= LONGEST
+                (r.x * r.x + r.y * r.y + r.z * r.z).sqrt() <= longest
             })
         })
     }
@@ -1603,7 +1616,7 @@ impl Document {
 }
 
 /// The rigid-body part of a compatibility mode (ledger A2, A3, A4, A20, A23, A26 to A30,
-/// A210).
+/// A210, A229, A231, A234).
 pub(crate) fn rigid_compat(compat: CppCompat) -> RigidCompat {
     RigidCompat {
         virtual_points_per_camera_pair: compat.virtual_points_per_camera_pair,
@@ -1617,6 +1630,9 @@ pub(crate) fn rigid_compat(compat: CppCompat) -> RigidCompat {
         uncalibrated_cameras_in_refinement: compat.uncalibrated_cameras_in_refinement,
         refinement_without_skew: compat.refinement_without_skew,
         pose_from_2d_uncapped: compat.pose_from_2d_uncapped,
+        rotations_continued_by_angle: compat.rotations_continued_by_angle,
+        refinement_divides_by_zero_angle: compat.refinement_divides_by_zero_angle,
+        poses_filtered_as_vectors: compat.poses_filtered_as_vectors,
     }
 }
 
@@ -2450,7 +2466,9 @@ mod review13_tests {
 
     /// The finalize run again right after itself changes nothing where
     /// `finalize_repeat_is_noop` says so, on the pig project with a 25 Hz cutoff, filtered
-    /// by pose and by 3D points; and a rotation longer than 2π is caught.
+    /// by pose and by 3D points; also with a rotation longer than 2π, which XMALab 3's
+    /// continuity rule replaces again on every pass (ledger A214, A229). A rotation that is
+    /// not finite is caught.
     #[test]
     fn review13_finalize_repeat_is_noop_on_pig() {
         for filter_3d in [false, true] {
@@ -2480,9 +2498,10 @@ mod review13_tests {
             assert_eq!(once.warnings, thrice.warnings);
 
             // A raw rotation longer than 2π after one turned the other way: a second pass
-            // replaces it again, and the check refuses.
-            let make_long = || {
+            // of XMALab 3's rule replaces it again, one of the default rule does not.
+            let make_long = |compat: CppCompat| {
                 let mut doc = open();
+                doc.set_compat(compat);
                 let t = Arc::make_mut(&mut doc.project.trials[0]);
                 let b = Arc::make_mut(&mut t.rigid_bodies[0]);
                 let f = (1..b.raw.valid.len())
@@ -2492,16 +2511,29 @@ mod review13_tests {
                 b.raw.poses[f].rotation = -r / r.norm() * 7.0;
                 doc
             };
-            let mut long = make_long();
-            let mut long_twice = make_long();
-            assert!(!long.finalize_repeat_is_noop(0));
-            long.finalize_trial(0);
-            long_twice.finalize_trial(0);
-            long_twice.finalize_trial(0);
-            assert_ne!(
-                format!("{:?}", long.project.trials[0].rigid_bodies[0].raw),
-                format!("{:?}", long_twice.project.trials[0].rigid_bodies[0].raw)
-            );
+            let by_angle = CppCompat {
+                rotations_continued_by_angle: true,
+                ..CppCompat::FIXED
+            };
+            for (compat, same) in [(CppCompat::FIXED, true), (by_angle, false)] {
+                let mut long = make_long(compat);
+                let mut long_twice = make_long(compat);
+                assert!(long.finalize_repeat_is_noop(0));
+                long.finalize_trial(0);
+                long_twice.finalize_trial(0);
+                long_twice.finalize_trial(0);
+                assert_eq!(
+                    format!("{:?}", long.project.trials[0].rigid_bodies[0].raw)
+                        == format!("{:?}", long_twice.project.trials[0].rigid_bodies[0].raw),
+                    same
+                );
+            }
+            let mut broken = open();
+            let t = Arc::make_mut(&mut broken.project.trials[0]);
+            Arc::make_mut(&mut t.rigid_bodies[0]).raw.poses[0]
+                .rotation
+                .x = f64::NAN;
+            assert!(!broken.finalize_repeat_is_noop(0));
         }
     }
 

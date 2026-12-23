@@ -700,15 +700,20 @@ pub fn parse_allowlist(text: &str) -> Result<Vec<AllowEntry>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_file;
 
-    const CLEAN: &str = include_str!("../fixtures/clean.json");
-    const SYS: &str = include_str!("../fixtures/sys-crate.json");
-    const CC: &str = include_str!("../fixtures/build-script-cc.json");
-    const ARCH: &str = include_str!("../fixtures/architecture.json");
+    // Files for `test_file`.
+    const CLEAN: &str = "fixtures/clean.json";
+    const SYS: &str = "fixtures/sys-crate.json";
+    const CC: &str = "fixtures/build-script-cc.json";
+    const ARCH: &str = "fixtures/architecture.json";
 
     #[test]
     fn clean_graph_passes() {
-        let r = check(CLEAN, &[]).unwrap();
+        let Some(meta) = test_file(CLEAN) else {
+            return;
+        };
+        let r = check(&meta, &[]).unwrap();
         assert_eq!(r.violations, vec![]);
         // The member `app` is checked too (review 2026-11-20, finding 2a).
         assert_eq!(r.packages_checked, 3);
@@ -716,7 +721,10 @@ mod tests {
 
     #[test]
     fn sys_crate_with_links_fails() {
-        let r = check(SYS, &[]).unwrap();
+        let Some(meta) = test_file(SYS) else {
+            return;
+        };
+        let r = check(&meta, &[]).unwrap();
         assert_eq!(
             r.violations,
             vec![
@@ -733,7 +741,10 @@ mod tests {
 
     #[test]
     fn build_script_using_cc_fails() {
-        let r = check(CC, &[]).unwrap();
+        let Some(meta) = test_file(CC) else {
+            return;
+        };
+        let r = check(&meta, &[]).unwrap();
         assert_eq!(
             r.violations,
             vec![Violation::NativeBuildScript {
@@ -751,33 +762,42 @@ mod tests {
 
     #[test]
     fn allowlisted_package_is_exempt() {
+        let Some(meta) = test_file(SYS) else {
+            return;
+        };
         let allow = parse_allowlist(
             "# approved by the user\n[[allow]]\nname = \"libfoo-sys\"\nreason = \"test\"\n",
         )
         .unwrap();
         assert_eq!(allow.len(), 1);
-        let r = check(SYS, &allow).unwrap();
+        let r = check(&meta, &allow).unwrap();
         assert_eq!(r.violations, vec![]);
     }
 
     #[test]
     fn architecture_rules() {
-        let r = check(ARCH, &[]).unwrap();
+        let Some(meta) = test_file(ARCH) else {
+            return;
+        };
+        let r = check(&meta, &[]).unwrap();
         let msgs: Vec<String> = r.violations.iter().map(ToString::to_string).collect();
         assert_eq!(msgs.len(), 2, "{msgs:?}");
         assert!(msgs[0].starts_with("xma-engine: depends on egui"));
         assert!(msgs[1].starts_with("xma-vision: depends on xma-model"));
     }
 
-    const MEMBER_NATIVE: &str = include_str!("../fixtures/member-native.json");
-    const SYS_UNDERSCORE: &str = include_str!("../fixtures/sys-underscore.json");
-    const BUILD_CLOSURE: &str = include_str!("../fixtures/build-closure.json");
-    const ARCH_MORE: &str = include_str!("../fixtures/architecture-more.json");
+    const MEMBER_NATIVE: &str = "fixtures/member-native.json";
+    const SYS_UNDERSCORE: &str = "fixtures/sys-underscore.json";
+    const BUILD_CLOSURE: &str = "fixtures/build-closure.json";
+    const ARCH_MORE: &str = "fixtures/architecture-more.json";
 
     /// Review 2026-11-20 (parity-xtask finding 2a): the native-code rules
     /// apply to workspace members, and the allowlist never excuses a member.
     #[test]
     fn review12_member_with_native_code_fails() {
+        let Some(meta) = test_file(MEMBER_NATIVE) else {
+            return;
+        };
         let expected = vec![
             Violation::Links {
                 package: "xma-video".into(),
@@ -788,20 +808,23 @@ mod tests {
                 tools: vec!["cc".into()],
             },
         ];
-        let r = check(MEMBER_NATIVE, &[]).unwrap();
+        let r = check(&meta, &[]).unwrap();
         assert_eq!(r.violations, expected);
         let allow = parse_allowlist(
             "[[allow]]\nname = \"xma-vision\"\nreason = \"t\"\n\
              [[allow]]\nname = \"xma-video\"\nreason = \"t\"\n",
         )
         .unwrap();
-        assert_eq!(check(MEMBER_NATIVE, &allow).unwrap().violations, expected);
+        assert_eq!(check(&meta, &allow).unwrap().violations, expected);
     }
 
     /// Finding 2b: `_sys` and the `-sys-` / `_sys_` infix forms are binding names.
     #[test]
     fn review12_sys_name_with_underscore_or_infix_fails() {
-        let r = check(SYS_UNDERSCORE, &[]).unwrap();
+        let Some(meta) = test_file(SYS_UNDERSCORE) else {
+            return;
+        };
+        let r = check(&meta, &[]).unwrap();
         let flagged: Vec<&str> = r
             .violations
             .iter()
@@ -822,7 +845,10 @@ mod tests {
     /// against the package that uses it (it is flagged on its own).
     #[test]
     fn review12_build_tool_behind_wrapper_fails() {
-        let r = check(BUILD_CLOSURE, &[]).unwrap();
+        let Some(meta) = test_file(BUILD_CLOSURE) else {
+            return;
+        };
+        let r = check(&meta, &[]).unwrap();
         assert_eq!(
             r.violations,
             vec![
@@ -846,7 +872,10 @@ mod tests {
     /// GUI toolkit includes `winit`, `epaint` and `egui-wgpu`.
     #[test]
     fn review12_more_architecture_rules() {
-        let r = check(ARCH_MORE, &[]).unwrap();
+        let Some(meta) = test_file(ARCH_MORE) else {
+            return;
+        };
+        let r = check(&meta, &[]).unwrap();
         let mut msgs: Vec<String> = r.violations.iter().map(ToString::to_string).collect();
         msgs.sort();
         let starts: Vec<&str> = msgs.iter().map(|m| m.split(';').next().unwrap()).collect();
@@ -867,8 +896,10 @@ mod tests {
     #[test]
     fn review12c_link_attribute_in_member_source_fails() {
         let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures");
-        let meta =
-            include_str!("../fixtures/member-link-attr.json").replace("@FIXTURES@", fixtures);
+        let Some(meta) = test_file("fixtures/member-link-attr.json") else {
+            return;
+        };
+        let meta = meta.replace("@FIXTURES@", fixtures);
         let expected = vec![
             Violation::LinkAttribute {
                 package: "xma-video".into(),

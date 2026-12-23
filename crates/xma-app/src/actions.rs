@@ -1091,20 +1091,35 @@ fn collect(ctx: &egui::Context, acx: &ActionContext<'_>, frame_arrows_only: bool
     let table = shortcut_table();
     let mut out = Vec::new();
     ctx.input_mut(|i| {
+        // The modifiers held at the event looked at, as far as this frame's events tell;
+        // else those held at the end of the frame.
+        let mut held = i.modifiers;
+        let mut cut = false;
         i.events.retain(|e| {
-            let egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } = e
-            else {
+            let press = match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some((*key, *modifiers)),
+                // Once a frame: the key held down can repeat within a slow one.
+                egui::Event::Cut if !std::mem::replace(&mut cut, true) => {
+                    cut_keys(held, cfg!(target_os = "windows"))
+                }
+                egui::Event::ModifiersChanged(m) => {
+                    held = *m;
+                    None
+                }
+                _ => None,
+            };
+            let Some((key, modifiers)) = press else {
                 return true;
             };
             let found = table.iter().find(|(k, a)| {
-                k.logical_key == *key
-                    && (same_modifiers(k.modifiers, *modifiers)
-                        || (takes_shift(k, a) && same_modifiers(Modifiers::SHIFT, *modifiers)))
+                k.logical_key == key
+                    && (same_modifiers(k.modifiers, modifiers)
+                        || (takes_shift(k, a) && same_modifiers(Modifiers::SHIFT, modifiers)))
                     && (!frame_arrows_only || frame_arrow(k, a))
                     && !(text_focus && text_field_key(k))
                     && a.enabled(acx)
@@ -1119,6 +1134,23 @@ fn collect(ctx: &egui::Context, acx: &ActionContext<'_>, frame_arrows_only: bool
         });
     });
     out
+}
+
+/// The keys behind the toolkit's "cut" event: Ctrl+X, and on Windows Shift+Delete too,
+/// arrive as [`egui::Event::Cut`] and as no key press (`egui-winit`, `is_cut_command`; it
+/// is what text fields cut by). So does a keyboard's own Cut key, on every system, which is
+/// no shortcut and must not close the dataset. The event does not say which key it was:
+/// `held`, what was held then, decides, and with neither Ctrl (Command on macOS) nor Shift
+/// nothing is done. That is also the case when Ctrl+X is pressed and let go within one
+/// frame. No shortcut is one of the keys that arrive as "copy" or "paste".
+fn cut_keys(held: Modifiers, windows: bool) -> Option<(Key, Modifiers)> {
+    if held.command {
+        Some((Key::X, held))
+    } else if windows && held.shift {
+        Some((Key::Delete, held))
+    } else {
+        None
+    }
 }
 
 /// The Left and Right arrows as the previous and next frame keys.
@@ -1173,6 +1205,43 @@ mod tests {
         assert!(!Action::UndistortSequence.enabled(&cx));
         let busy = ActionContext { busy: true, ..cx };
         assert!(!Action::LoadProject.enabled(&busy));
+    }
+
+    /// The toolkit's "cut" event is read as the keys pressed, and only those of the two
+    /// that are shortcuts.
+    #[test]
+    fn the_cut_event_is_ctrl_x_or_shift_delete() {
+        let shortcut = |held, windows| {
+            let (key, modifiers) = cut_keys(held, windows)?;
+            shortcut_table()
+                .into_iter()
+                .find(|(k, _)| k.logical_key == key && same_modifiers(k.modifiers, modifiers))
+                .map(|(_, a)| a)
+        };
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        for windows in [false, true] {
+            assert_eq!(shortcut(ctrl, windows), Some(Action::CloseProject));
+            // Ctrl+Shift+Delete is no shortcut, and does not close the dataset.
+            assert_eq!(shortcut(ctrl | Modifiers::SHIFT, windows), None);
+            // A keyboard's own Cut key, or both keys let go within the frame.
+            assert_eq!(shortcut(Modifiers::NONE, windows), None);
+        }
+        let shift = Modifiers::SHIFT;
+        assert_eq!(shortcut(shift, true), Some(Action::DeleteAllAboveError));
+        // Elsewhere Shift+Delete arrives as a key; this is the Cut key with Shift.
+        assert_eq!(shortcut(shift, false), None);
+    }
+
+    /// Ctrl+C and Ctrl+Insert arrive as "copy", Ctrl+V and Shift+Insert as "paste": none
+    /// of them may become a shortcut without `collect` reading those events too.
+    #[test]
+    fn no_shortcut_arrives_as_copy_or_paste() {
+        for (k, a) in shortcut_table() {
+            let ctrl = k.modifiers.command || k.modifiers.ctrl;
+            let lost = (ctrl && matches!(k.logical_key, Key::C | Key::V))
+                || matches!(k.logical_key, Key::Insert | Key::Copy | Key::Paste);
+            assert!(!lost, "{a:?}: {}", shortcut_label(&k));
+        }
     }
 
     /// A floating panel's window as `shell/floating.rs` handles its keys: the frame arrows

@@ -43,7 +43,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::bytes::{i32_at, read_at, row_starts, u16_at, u32_at};
+use crate::bytes::{i32_at, read_at, read_open, row_starts, u16_at, u32_at};
 use crate::convert::scale_u16_to_u8;
 use crate::{Frame, FrameSource, Pixels, SourceInfo, SourceKind, VideoCompat, VideoError};
 
@@ -314,9 +314,11 @@ impl FrameSource for CineSource {
                 readable: self.data_offsets.len(),
             });
         };
-        let data = read_at(&mut self.file, offset, self.data_len).map_err(|e| VideoError::Io {
-            path: self.path.clone(),
-            source: e,
+        let data = read_open(&mut self.file, &self.path, offset, self.data_len).map_err(|e| {
+            VideoError::Io {
+                path: self.path.clone(),
+                source: e,
+            }
         })?;
         let (w, h) = (self.info.width as usize, self.info.height as usize);
         Ok(Frame {
@@ -698,6 +700,9 @@ mod tests {
     /// Every frame of every `.cine` reference file and test fixture, in both modes.
     #[test]
     fn review13_cine_read_frame_equals_old_path_on_files() {
+        let Some(fixtures) = crate::test_data() else {
+            return;
+        };
         let mut files: Vec<PathBuf> = Vec::new();
         for name in ["video_cine_a", "video_cine_b", "video_cine_v0"] {
             if let Some(ds) = xma_oracle::dataset(name) {
@@ -710,7 +715,6 @@ mod tests {
                 );
             }
         }
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
         files.extend(
             std::fs::read_dir(&fixtures)
                 .expect("tests/data")

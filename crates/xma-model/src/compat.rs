@@ -224,7 +224,9 @@ pub struct CppCompat {
     /// Ledger F25: export details: a zero translation is written `-0`; an empty
     /// description is used as it is in names; events with empty or equal names share a
     /// file; with no markers or bodies lines have no end. Fixed: `0`; the default name
-    /// (`marker%03d`, `RigidBody%03d`); distinct file names; proper line ends.
+    /// (`marker%03d`, `RigidBody%03d`); distinct file names; proper line ends. Also ledger
+    /// F96: names are written as they are. Fixed: a label with a comma, a quote or a line
+    /// break is quoted.
     pub export_details: bool,
     /// Ledger F34 (CD8): File > New dataset with a camera whose images do not share one
     /// size: XMALab 3 shows "<camera> : Resolutions do not match" and still opens the
@@ -425,7 +427,10 @@ pub struct CppCompat {
     /// Ledger F52: an imported file's `nan` and `inf` fields (2D points, marker and rigid-body
     /// reference points, virtual-point coordinates, a frame specification) are read with
     /// `QString::toDouble` and stored as NaN and infinities. Fixed: the import is refused
-    /// with a sentence naming the file and line.
+    /// with a sentence naming the file and line. Also ledger F94 to F96: text is read as 0,
+    /// columns are not checked, and quoted names are not understood. Fixed: `NaN`, `NA` and
+    /// empty are missing, other text and columns that do not fit are refused, and quoted
+    /// names are read.
     pub nonfinite_imports_accepted: bool,
     /// Ledger F59: a dataset made from an XMA Portal project numbers its cameras' portal
     /// ids (and names, "Camera <id>") from every `cameraNumber` in the metadata, trial
@@ -525,6 +530,51 @@ pub struct CppCompat {
     /// mean size after every single point. Fixed: the points are written first and the
     /// follow-up work is done once per marker and frame at the end.
     pub point_edits_follow_up_per_point: bool,
+    /// Ledger F90: a trial imported from another project file keeps its name when the
+    /// project already has a trial of that name (or it is named "Default" without being the
+    /// Default trial), and the two overwrite each other in the saved file. Fixed: it gets a
+    /// free name ("Trial 1 (2)").
+    pub imported_trial_keeps_taken_name: bool,
+    /// Ledger F91: a trial whose `<Trial>` element stores no `nbImages` takes its frame
+    /// count from its video at the stored path only, and one not known is written as 0 and
+    /// believed later. This is XMALab 3's reader alone; its window then counts the frames of
+    /// a trial whose video is not there by the first marker, and takes the count of the video
+    /// it finds, whatever that is (`MainWindow::checkTrialImagePaths`, which this mode does
+    /// not do; the recording speed stays 0). Fixed: the video is searched for beside the
+    /// project and believed when it is as long as the trial's marker files, else their rows
+    /// are the count; without marker files a video found so is used with a warning, unless
+    /// the trial's end frame is its last. A stored 0 is taken as not known, and a count or
+    /// recording speed that is not known, or may be another trial's, is not written.
+    pub frame_count_from_stored_path_only: bool,
+    /// Ledger F92: File > New dataset stores two images of a camera that have the same file
+    /// name (a grid and a calibration image from different folders) under that one name, so
+    /// one replaces the other. Fixed: the second gets a free name.
+    pub new_dataset_images_share_names: bool,
+    /// Ledger F93: a trial may be named "Default", the name by which a project file's
+    /// Default trial is recognised: it comes back with one frame and without its videos.
+    /// Fixed: only the attribute `Default`, which XMALab writes since it has Default trials,
+    /// makes a trial of that name the Default trial. The name is refused for a new trial, and
+    /// an ordinary trial that has it gets another when the Default trial joins the project.
+    pub trial_named_default_accepted: bool,
+    /// Ledger A229: before the pose filter, a rotation vector more than 150 degrees from the
+    /// one before it is turned by a full turn whatever its length, so a body near its
+    /// reference orientation gets false full turns that the filter smears. Fixed: the vector
+    /// is written with the number of turns that brings it nearest to the one before it.
+    pub rotations_continued_by_angle: bool,
+    /// Ledger A230: "Yes" to the Undistortion workspace's pending-changes question refits the
+    /// grids and leaves the calibration and the trials on the old ones. Fixed: the cameras
+    /// are calibrated again and the trials flagged, as "recompute undistortion" does.
+    pub pending_grids_not_recalibrated: bool,
+    /// Ledger A231: the pose refinement divides by the rotation angle of the camera and of
+    /// the body, so a rotation of exactly zero gives NaN and the pose is not refined. Fixed:
+    /// the limits are used for a vanishing angle.
+    pub refinement_divides_by_zero_angle: bool,
+    /// Ledger A234: the pose filter works on the six stored numbers of a pose. Near a full turn
+    /// from the reference it averages across jumps of the rotation vector; and the stored
+    /// translation depends on the rotation, so that the two, filtered apart, no longer fit
+    /// together and the body is put in the wrong place. Fixed: the rotation is filtered as a
+    /// unit quaternion and the position as the path of the body's centre.
+    pub poses_filtered_as_vectors: bool,
 }
 
 impl CppCompat {
@@ -646,6 +696,14 @@ impl CppCompat {
         trial_images_same_folder_for_same_name: false,
         pose_from_2d_uncapped: false,
         point_edits_follow_up_per_point: false,
+        imported_trial_keeps_taken_name: false,
+        frame_count_from_stored_path_only: false,
+        new_dataset_images_share_names: false,
+        trial_named_default_accepted: false,
+        rotations_continued_by_angle: false,
+        pending_grids_not_recalibrated: false,
+        refinement_divides_by_zero_angle: false,
+        poses_filtered_as_vectors: false,
     };
 
     /// Everything as XMALab 3 (commit `2967a7e`) does it: the mode `xma parity` runs in and
@@ -767,6 +825,14 @@ impl CppCompat {
         trial_images_same_folder_for_same_name: true,
         pose_from_2d_uncapped: true,
         point_edits_follow_up_per_point: true,
+        imported_trial_keeps_taken_name: true,
+        frame_count_from_stored_path_only: true,
+        new_dataset_images_share_names: true,
+        trial_named_default_accepted: true,
+        rotations_continued_by_angle: true,
+        pending_grids_not_recalibrated: true,
+        refinement_divides_by_zero_angle: true,
+        poses_filtered_as_vectors: true,
     };
 
     /// The ledger items and whether each is reproduced, in ledger order.
@@ -889,6 +955,14 @@ impl CppCompat {
             (self.trial_images_same_folder_for_same_name, "F71"),
             (self.pose_from_2d_uncapped, "A210"),
             (self.point_edits_follow_up_per_point, "A216"),
+            (self.imported_trial_keeps_taken_name, "F90"),
+            (self.frame_count_from_stored_path_only, "F91"),
+            (self.new_dataset_images_share_names, "F92"),
+            (self.trial_named_default_accepted, "F93"),
+            (self.rotations_continued_by_angle, "A229"),
+            (self.pending_grids_not_recalibrated, "A230"),
+            (self.refinement_divides_by_zero_angle, "A231"),
+            (self.poses_filtered_as_vectors, "A234"),
         ];
         v.sort_by_key(|(_, k)| (k.as_bytes()[0], k[1..].parse::<u32>().unwrap_or(0)));
         v.into_iter().map(|(on, k)| (k, on)).collect()
@@ -926,7 +1000,7 @@ mod tests {
         assert!(CppCompat::XMALAB3.describe().starts_with("XMALab 3"));
         assert!(CppCompat::FIXED.items().iter().all(|(_, on)| !on));
         assert!(CppCompat::XMALAB3.items().iter().all(|(_, on)| *on));
-        assert_eq!(CppCompat::FIXED.items().len(), 116);
+        assert_eq!(CppCompat::FIXED.items().len(), 124);
         let mixed = CppCompat {
             offset_header: true,
             five_iterations: true,

@@ -200,7 +200,12 @@ impl Document {
                 )?)
             }
             Export::MarkerDistances { from, to } => Ok(ExportOutput::File(
-                precision::marker_to_marker_distances(&self.project.trials[trial], *from, *to)?,
+                precision::marker_to_marker_distances_with(
+                    &self.project.trials[trial],
+                    *from,
+                    *to,
+                    self.compat(),
+                )?,
             )),
             Export::PrecisionInfo { from, to } => Ok(ExportOutput::File(
                 precision::precision_info(&self.project.trials[trial], *from, *to, self.compat())?,
@@ -275,16 +280,20 @@ impl Document {
 ///
 /// Ported from core/RigidBody.cpp, RigidBody::saveOptimized (`:1477-1516`, `withHeader`),
 /// as `RigidBodyDialog::on_pushButtonExport_clicked` calls it. A name missing for a point
-/// is written empty.
+/// is written empty; one with a comma, a quote or a line break is quoted (ledger F96; only
+/// the window, which has no XMALab 3 mode, writes this file).
 #[must_use]
 pub fn rigid_body_references(names: &[String], points: &[xma_model::Point3]) -> String {
     use xma_io::cfmt::format_g17 as g;
+    use xma_io::cparse::csv_label;
     let mut s = String::new();
     let n = points.len();
     for j in 0..n {
         let name = names.get(j).map_or("", String::as_str);
-        s.push_str(&format!("{name}_x,{name}_y,{name}_z"));
-        s.push_str(if j + 1 == n { "\n" } else { "," });
+        for (k, axis) in ["_x", "_y", "_z"].iter().enumerate() {
+            s.push_str(&csv_label(&format!("{name}{axis}"), false));
+            s.push_str(if k == 2 && j + 1 == n { "\n" } else { "," });
+        }
     }
     for (j, p) in points.iter().enumerate() {
         s.push_str(&format!("{},{},{}", g(p.x), g(p.y), g(p.z)));
@@ -358,7 +367,7 @@ pub fn write_output_with(
         let name = if one_file {
             f.name.clone()
         } else {
-            xma_io::export::safe_component(&f.name, compat.export_names_as_given)
+            folder_name(f, compat)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
         };
         let path = dir.join(&name);
@@ -366,6 +375,41 @@ pub fn write_output_with(
         written.push(path);
     }
     Ok(written)
+}
+
+/// The name a file of a folder export is written under.
+fn folder_name(f: &ExportFile, compat: xma_model::CppCompat) -> Result<String, String> {
+    xma_io::export::safe_component(&f.name, compat.export_names_as_given)
+}
+
+/// How many files a folder export would replace in `dir` ([`write_output_with`]): the window
+/// asks before it writes (ledger U186).
+#[must_use]
+pub fn existing_files(
+    dir: &std::path::Path,
+    files: &[ExportFile],
+    compat: xma_model::CppCompat,
+) -> usize {
+    files
+        .iter()
+        .filter(|f| folder_name(f, compat).is_ok_and(|n| dir.join(n).exists()))
+        .count()
+}
+
+/// The frames (0-based) of a numbered sequence whose file, `name(frame)`, exists in `dir`: a
+/// name `<base>.<frame + 1>.<type>`. The folder is listed, so that the time does not depend
+/// on the number of frames.
+pub(crate) fn existing_frames(
+    dir: &std::path::Path,
+    name: impl Fn(usize) -> std::path::PathBuf,
+) -> Vec<usize> {
+    let frame = |path: std::path::PathBuf| {
+        let number = std::path::Path::new(path.file_stem()?).extension()?;
+        let f = number.to_str()?.parse::<usize>().ok()?.checked_sub(1)?;
+        (name(f) == path).then_some(f)
+    };
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.filter_map(|e| frame(e.path())).collect()
 }
 
 #[cfg(test)]

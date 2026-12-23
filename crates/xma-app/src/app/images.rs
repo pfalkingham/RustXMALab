@@ -22,10 +22,10 @@ use xma_engine::trial_images::{
 use xma_vision::visual_filter::VisualFilter;
 
 use super::XmaApp;
-use crate::dialogs::Dialog;
 use crate::dialogs::exports::{ExportAction, Flow};
 use crate::dialogs::from_to::ImageFormat;
 use crate::dialogs::images::{DENOISE_FOLDER_TITLE, DenoiseDialog, ImagesAnswer};
+use crate::dialogs::{Dialog, DialogResult, replace};
 use crate::editing::EditRequest;
 use crate::jobs::{JobHandle, Polled, Worker};
 
@@ -119,7 +119,10 @@ fn format_of(f: ImageFormat) -> TrialImageFormat {
 }
 
 impl XmaApp {
-    /// The visual filter settings of this machine.
+    /// The visual filter settings of this machine, for the images an export writes: at full
+    /// strength, since the strength in Display Options is for the views (ledger U191).
+    /// Undistorted Trial images replaces the strength when its dialog says to follow
+    /// Display Options (ledger U193); All Trials for External has no dialog and never does.
     fn filter_settings(&self) -> VisualFilter {
         let s = &self.settings;
         VisualFilter {
@@ -128,12 +131,19 @@ impl XmaApp {
             img_wt: s.visual_filter_img_wt,
             blur_wt: s.visual_filter_blur_wt,
             gamma: s.visual_filter_gamma,
+            strength: 1.0,
         }
     }
 
     /// Starts Undistorted Trial images or All Trials for External into `dir` (from
     /// `dialogs::exports::write`, once the folder is chosen).
     pub fn start_images_export(&mut self, flow: &Flow, dir: &Path) {
+        self.run_images_export(flow, dir, false);
+    }
+
+    /// [`XmaApp::start_images_export`]: unless `confirmed`, a folder that holds files the run
+    /// would replace is asked about first (ledger U186).
+    pub(super) fn run_images_export(&mut self, flow: &Flow, dir: &Path, confirmed: bool) {
         let Some(doc) = self.session.doc.as_ref() else {
             return;
         };
@@ -141,12 +151,19 @@ impl XmaApp {
         let (title, work): (&'static str, Box<ExportWork>) = match flow.action {
             ExportAction::TrialImages => {
                 let Some(c) = flow.images else { return };
+                let mut filter = filter;
+                let mut filtered = c.filtered;
+                if c.filtered && c.follow_strength {
+                    filter.strength = self.settings.visual_filter_fraction();
+                    // As in the views, 0 % is the unfiltered image (in colour if it is).
+                    filtered = self.settings.visual_filter_percent() > 0;
+                }
                 let spec = TrialImagesSpec {
                     trial: flow.trial,
                     first: c.first,
                     last: c.last,
                     format: format_of(c.format),
-                    filtered: c.filtered,
+                    filtered,
                     filter,
                     camera: None,
                 };
@@ -160,6 +177,9 @@ impl XmaApp {
                         return;
                     }
                 };
+                if !confirmed && self.asked_to_replace(job.existing_files(), flow, dir) {
+                    return;
+                }
                 (
                     TRIAL_IMAGES_TITLE,
                     Box::new(move |h: &JobHandle| {
@@ -194,6 +214,9 @@ impl XmaApp {
                     &|t| files.get(t).cloned().unwrap_or_default(),
                     filter,
                 );
+                if !confirmed && self.asked_to_replace(job.existing_files(), flow, dir) {
+                    return;
+                }
                 (
                     ALL_TRIALS_TITLE,
                     Box::new(move |h: &JobHandle| {
@@ -227,6 +250,20 @@ impl XmaApp {
             _ => return,
         };
         self.start_export_run(title, work);
+    }
+
+    /// Asks before an export of images replaces `n` files in `dir`; false when there are none.
+    fn asked_to_replace(&mut self, n: usize, flow: &Flow, dir: &Path) -> bool {
+        if n > 0 {
+            self.dialogs.open(Dialog::Replace {
+                message: replace::files_text(n, &dir.display().to_string()),
+                then: Box::new(DialogResult::WriteImages(
+                    Box::new(flow.clone()),
+                    dir.to_path_buf(),
+                )),
+            });
+        }
+        n > 0
     }
 
     /// Runs `work` on a worker thread as the cancelable job `title` in the Progress panel;
@@ -265,27 +302,47 @@ impl XmaApp {
                 trial,
                 folder,
                 settings,
+                replace,
             } => {
                 // Settings::setLastUsedDirectory(outputPath, true) on OK.
                 let abs = std::path::absolute(&folder).unwrap_or_else(|_| folder.clone());
                 self.settings.last_directory_used = abs.to_string_lossy().into_owned();
                 self.settings_dirty = true;
-                self.start_denoise(trial, &folder, &settings);
+                let Some(jobs) = self.denoise_jobs(trial, &folder, &settings) else {
+                    return;
+                };
+                let n = jobs.iter().map(DenoiseJob::existing_files).sum();
+                if n > 0 && !replace {
+                    self.dialogs.open(Dialog::Replace {
+                        message: replace::files_text(n, &folder.display().to_string()),
+                        then: Box::new(DialogResult::Images(ImagesAnswer::Denoise {
+                            trial,
+                            folder,
+                            settings,
+                            replace: true,
+                        })),
+                    });
+                } else {
+                    self.start_denoise(trial, &folder, &settings);
+                }
             }
         }
     }
 
-    /// Starts one "Denoise Trial" job per camera. Refused, with a Console line, while
-    /// another denoising runs.
-    pub fn start_denoise(&mut self, trial: usize, folder: &Path, settings: &DenoiseSettings) {
+    /// The job of each camera, or `None`, reported: another denoising runs (a Console line),
+    /// or a camera cannot be denoised.
+    fn denoise_jobs(
+        &mut self,
+        trial: usize,
+        folder: &Path,
+        settings: &DenoiseSettings,
+    ) -> Option<Vec<DenoiseJob>> {
         if self.images.denoise.is_some() {
             self.log
                 .error("Denoise Images cannot start while another denoising runs.".to_owned());
-            return;
+            return None;
         }
-        let Some(doc) = self.session.doc.as_ref() else {
-            return;
-        };
+        let doc = self.session.doc.as_ref()?;
         let files = self.trial_files(trial).cameras;
         let n = doc.project().cameras.len();
         let mut jobs = Vec::new();
@@ -297,10 +354,22 @@ impl XmaApp {
                     let msg = format!("{DENOISE_TITLE}: {e}");
                     self.log.error(msg.clone());
                     self.dialogs.error(msg);
-                    return;
+                    return None;
                 }
             }
         }
+        Some(jobs)
+    }
+
+    /// Starts one "Denoise Trial" job per camera. Refused, with a Console line, while
+    /// another denoising runs. Files there are replaced: the dialog's answer has asked.
+    pub fn start_denoise(&mut self, trial: usize, folder: &Path, settings: &DenoiseSettings) {
+        let Some(jobs) = self.denoise_jobs(trial, folder, settings) else {
+            return;
+        };
+        let Some(doc) = self.session.doc.as_ref() else {
+            return;
+        };
         let trial_name = doc.project().trials[trial].name.clone();
         let mut cameras = Vec::new();
         for job in jobs {
@@ -369,6 +438,10 @@ impl XmaApp {
             };
             let run = self.images.exports.remove(i);
             done.push((run.title, r));
+        }
+        if !done.is_empty() {
+            // The files written may be those a trial shows.
+            self.frames.check_files();
         }
         for (title, r) in done {
             match r {
@@ -469,6 +542,7 @@ impl XmaApp {
             .is_some_and(|r| r.cameras.iter().all(|c| c.report.is_some()))
         {
             let run = self.images.denoise.take().expect("a run");
+            self.frames.check_files();
             self.denoise_done(&run);
         }
     }

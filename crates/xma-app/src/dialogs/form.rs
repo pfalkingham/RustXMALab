@@ -466,12 +466,25 @@ pub fn qnum(v: f64) -> String {
 }
 
 /// The icon and text row of a message dialog (`ErrorDialog`, `ConfirmationDialog`): the
-/// 48-point `icon`, then `message`.
+/// 48-point `icon`, then `message`, wrapped so that a long path does not push the end of
+/// the sentence and the buttons out of the window.
 pub fn message_row(ui: &mut Ui, icons: &Icons, icon: Icon, message: &str) {
     ui.horizontal(|ui| {
+        ui.set_max_width(message_width(ui));
         ui.add(icons.image(ui.ctx(), icon, 48.0));
-        ui.label(message);
+        ui.add(egui::Label::new(message).wrap());
     });
+}
+
+/// The most a message dialog is wide.
+pub fn message_width(ui: &Ui) -> f32 {
+    (ui.ctx().content_rect().width() - 80.0).clamp(200.0, 640.0)
+}
+
+/// The most the scrolled text of a message dialog is high, so that the buttons under it are
+/// in the window.
+pub fn message_height(ui: &Ui) -> f32 {
+    (ui.ctx().content_rect().height() - 140.0).clamp(60.0, 600.0)
 }
 
 /// The rejecting and accepting buttons of a small dialog, right-aligned, the rejecting one

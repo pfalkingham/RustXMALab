@@ -41,16 +41,18 @@ use std::path::{Path, PathBuf};
 
 use xma_engine::Document;
 use xma_engine::export::{
-    Export, ExportError, ExportFailure, FrameRange, NO_RECORDING_SPEED, NO_SPEED_OR_CUTOFF,
-    NOT_CALIBRATED, Points2dOptions, Points3dOptions, TransformationsOptions, can_export_filtered,
+    Export, ExportError, ExportFailure, ExportOutput, FrameRange, NO_RECORDING_SPEED,
+    NO_SPEED_OR_CUTOFF, NOT_CALIBRATED, Points2dOptions, Points3dOptions, TransformationsOptions,
+    can_export_filtered,
 };
 
 use super::from_to::{FromTo, FromToAnswer};
 use super::point_import_export::{ImportExportKind, PointImportExportDialog};
-use super::{Dialog, DialogEnv, DialogResult, form, last_dir};
+use super::{Dialog, DialogEnv, DialogResult, form, last_dir, replace};
 use crate::XmaApp;
 use crate::icons::Icon;
 use crate::log::LogLevel;
+use crate::saving::complete_name;
 use crate::settings::ImportExportSettings;
 
 /// "Do you want to filter 3D Points?" (`MainWindow::save3DPoints`).
@@ -102,6 +104,9 @@ pub struct ImagesChoice {
     pub last: usize,
     pub format: super::from_to::ImageFormat,
     pub filtered: bool,
+    /// The filter is as strong as Display Options' "Strength" (only with `filtered`), else
+    /// at full strength (ledger U193).
+    pub follow_strength: bool,
 }
 
 /// Where an export stands: what it is and what has been answered so far.
@@ -438,13 +443,7 @@ pub fn plan(flow: &Flow, doc: &Document, s: &ImportExportSettings) -> Option<(Ex
 /// it (ignoring case).
 #[must_use]
 pub fn ensure_csv(path: PathBuf) -> PathBuf {
-    if path.to_string_lossy().to_lowercase().ends_with(".csv") {
-        path
-    } else {
-        let mut s = path.into_os_string();
-        s.push(".csv");
-        PathBuf::from(s)
-    }
+    complete_name(path, &["csv"]).0
 }
 
 // ---------------------------------------------------------------------------------------
@@ -477,7 +476,18 @@ fn run(app: &mut XmaApp, step: Step) {
     }
 }
 
-/// The file or folder dialog, then the export and the files.
+/// An export made and not yet written: it waits for the answer about the files it replaces.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadyExport {
+    dir: PathBuf,
+    output: ExportOutput,
+    /// The name of a one-file export.
+    name: String,
+    compat: xma_model::CppCompat,
+}
+
+/// The file or folder dialog, then the export and the files, after a question when files
+/// would be replaced that the system's dialog has not asked about (ledger U186).
 pub fn write(app: &mut XmaApp, flow: &Flow) {
     let Some(doc) = app.session.doc.as_ref() else {
         return;
@@ -504,6 +514,7 @@ pub fn write(app: &mut XmaApp, flow: &Flow) {
     };
     let start = last_dir(&app.settings);
     // The folder written into and the name of a one-file export.
+    let mut question = None;
     let (dir, name, remember_file, remember_dir) = match target {
         Target::Folder { remember } => {
             let Some(d) = app.file_chooser.pick_folder(FOLDER_TITLE, start.as_deref()) else {
@@ -518,7 +529,8 @@ pub fn write(app: &mut XmaApp, flow: &Flow) {
             else {
                 return;
             };
-            let p = ensure_csv(p);
+            let (p, exists) = complete_name(p, &["csv"]);
+            question = exists.then(|| replace::file_text(&p));
             let dir = p
                 .parent()
                 .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
@@ -561,7 +573,34 @@ pub fn write(app: &mut XmaApp, flow: &Flow) {
             return;
         }
     };
-    match xma_engine::export::write_output_with(&dir, &output, &name, compat) {
+    if let ExportOutput::Folder(files) = &output {
+        let n = xma_engine::export::existing_files(&dir, files, compat);
+        question = (n > 0).then(|| replace::files_text(n, &dir.display().to_string()));
+    }
+    let ready = ReadyExport {
+        dir,
+        output,
+        name,
+        compat,
+    };
+    match question {
+        Some(message) => app.dialogs.open(Dialog::Replace {
+            message,
+            then: Box::new(DialogResult::WriteExport(std::sync::Arc::new(ready))),
+        }),
+        None => write_ready(app, &ready),
+    }
+}
+
+/// Writes the files of an export.
+pub fn write_ready(app: &mut XmaApp, ready: &ReadyExport) {
+    let ReadyExport {
+        dir,
+        output,
+        name,
+        compat,
+    } = ready;
+    match xma_engine::export::write_output_with(dir, output, name, *compat) {
         Ok(written) => {
             let what = match written.as_slice() {
                 [one] => one.display().to_string(),
@@ -589,6 +628,7 @@ fn from_to_answer(f: &FromTo) -> Answer {
             last: b,
             format: f.format,
             filtered: f.filtered,
+            follow_strength: f.follows_strength(),
         })
     } else {
         Answer::Range(a, b)
@@ -658,6 +698,8 @@ pub fn show(d: &mut ExportDialog, ctx: &egui::Context, env: &mut DialogEnv<'_>) 
     let mut answer: Option<Answer> = None;
     let title = d.title();
     let icons = env.icons;
+    // Read each time the dialog is drawn: Display Options in a window of its own stays usable.
+    let strength = env.settings.visual_filter_percent();
     let modal = form::modal(ctx, egui::Id::unique("xma_export_modal"), |ui| {
         if form::dialog_title(ui, title) {
             out.close = true;
@@ -701,7 +743,7 @@ pub fn show(d: &mut ExportDialog, ctx: &egui::Context, env: &mut DialogEnv<'_>) 
                     }
                 });
             }
-            Form::FromTo(f) => match f.ui(ui) {
+            Form::FromTo(f) => match f.ui(ui, strength) {
                 Some(FromToAnswer::Ok) => {
                     answer = Some(from_to_answer(f));
                 }

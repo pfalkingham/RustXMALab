@@ -5,15 +5,16 @@
 //! it is at; the project is not changed. When it ends, one Console line per item says what was
 //! written, and the frames skipped (another size, unreadable, not written) and the items
 //! that could not be processed are listed in a message box (XMALab skips them silently,
-//! ledger U122). Cancel stops before the next frame; every file written is complete. XMALab 3
+//! ledger U122). Files the queue would replace are asked about once, before it runs (ledger
+//! U186). Cancel stops before the next frame; every file written is complete. XMALab 3
 //! runs the queue on the interface thread with no progress and no cancel (ledger U121).
 
 use xma_engine::undistort_sequence::{UndistortItem, UndistortJob, UndistortReport};
 
 use super::XmaApp;
 use super::images::{MAX_LINES, problems_text};
-use crate::dialogs::Dialog;
 use crate::dialogs::undistort_sequence::{TITLE, UndistortSequenceDialog};
+use crate::dialogs::{Dialog, DialogResult, replace};
 use crate::jobs::{Polled, Worker};
 
 /// A run of the queue on a worker thread.
@@ -35,22 +36,54 @@ impl XmaApp {
         )));
     }
 
-    /// Starts undistorting `items` on a worker thread. Refused, with a Console line, while
-    /// another run is going on.
-    pub fn start_undistort(&mut self, items: Vec<UndistortItem>) {
+    /// "Undistort" in the dialog: asks before files are replaced, unless that was answered
+    /// (`replace`), then starts.
+    pub(super) fn undistort_answer(&mut self, items: Vec<UndistortItem>, replace: bool) {
+        let Some(job) = self.undistort_job(&items) else {
+            return;
+        };
+        let there = job.existing_files();
+        let folder = there.first().and_then(|p| p.parent());
+        match folder.filter(|_| !replace) {
+            Some(dir) => {
+                let mut place = dir.display().to_string();
+                if there.iter().any(|p| p.parent() != Some(dir)) {
+                    place.push_str(" and other folders");
+                }
+                self.dialogs.open(Dialog::Replace {
+                    message: replace::files_text(there.len(), &place),
+                    then: Box::new(DialogResult::UndistortSequence {
+                        items,
+                        replace: true,
+                    }),
+                });
+            }
+            None => self.start_undistort(items),
+        }
+    }
+
+    /// The run of `items`, or `None`, reported: another one is going on (a Console line), or
+    /// the items cannot be undistorted.
+    fn undistort_job(&mut self, items: &[UndistortItem]) -> Option<UndistortJob> {
         if self.undistort.is_some() {
             self.log
                 .error("Undistort sequence cannot start while another one runs.".to_owned());
-            return;
+            return None;
         }
-        let Some(doc) = &self.session.doc else { return };
-        let job = match UndistortJob::new(doc, items.clone()) {
-            Ok(j) => j,
-            Err(e) => {
+        let doc = self.session.doc.as_ref()?;
+        UndistortJob::new(doc, items.to_vec())
+            .map_err(|e| {
                 self.log.error(e.clone());
                 self.dialogs.error(e);
-                return;
-            }
+            })
+            .ok()
+    }
+
+    /// Starts undistorting `items` on a worker thread. Refused, with a Console line, while
+    /// another run is going on. Files there are replaced: [`XmaApp::undistort_answer`] asks.
+    pub fn start_undistort(&mut self, items: Vec<UndistortItem>) {
+        let Some(job) = self.undistort_job(&items) else {
+            return;
         };
         let handle = self.jobs.start(TITLE, true);
         let spawned = Worker::spawn("xma-undistort", &handle, move |worker| {
@@ -103,6 +136,7 @@ impl XmaApp {
             Polled::Stopped => None,
         };
         let run = self.undistort.take().expect("a run is going on");
+        self.frames.check_files();
         match report {
             Some(r) => self.undistort_done(&run.items, &r),
             None => {

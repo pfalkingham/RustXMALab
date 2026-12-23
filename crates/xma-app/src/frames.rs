@@ -31,13 +31,28 @@
 //! [`FrameCache`], whose ready callback requests a repaint. In marker tracking, each
 //! visible camera's video is also given the active trial's start-to-end frames to read in
 //! the background ([`Frames::set_fill_allowed`], `plan_fill`; ledger U178). While a frame is on its way the
-//! view keeps the previous image. The visual filter (Display Options, "filter images") is applied to a
+//! view keeps the previous image, or shows the newest of the frames asked for before it that
+//! has arrived meanwhile (`stand_in`): while the slider is dragged over frames that are not
+//! in memory, each arrives when the slider is already further on, and the view would
+//! otherwise stand still until the drag stops. The visual filter (Display Options, "filter images") is applied to a
 //! decoded frame before the views are drawn, not on a worker thread, and during a tracking
 //! run the frame reached is written to its texture before the views are drawn with its
 //! points, so that a view never stays on an older frame than the frame bar
 //! (`tests/view_follows_tracking.rs`). A frame that cannot be read shows no image and writes one
 //! line to the Console (the C++ shows frame 0 there). A source that cannot be opened (for
 //! example ffmpeg missing) shows its message in the view and writes it to the Console once.
+//! After an input/output error (a disk or a network share that went away) both are tried
+//! again about once a second while they are wanted (ledger V40).
+//!
+//! The pictures of a source are those its files held when it was opened. After an edit that
+//! gives a trial its files, its undo or redo, and when the files are found to have another
+//! size or time of change ([`Frames::check_files`]), every video is closed with all that was
+//! made from it and opened again ([`Frames::files_replaced`], ledger V39).
+//!
+//! With the visual filter off (or its strength at 0 %), an image sequence in colour is shown in colour: each file is
+//! decoded in colour on a worker thread, and shown grey until that is there (playing waits
+//! for the colour). A file whose red, green and blue are equal everywhere is grey. During a
+//! tracking run the frames are shown grey (ledger V41).
 //!
 //! The camera's flip flag mirrors every image horizontally, as `cv::flip(image, image, 1)`
 //! does in the C++ readers (`core/Image.cpp`, `AviVideo.cpp`, `CineVideo.cpp`, and so
@@ -51,12 +66,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui_wgpu;
 use xma_engine::Document;
 use xma_model::CalibrationType;
-use xma_video::cache::{CacheOptions, FrameCache, SourceId};
+use xma_video::cache::{CacheError, CacheOptions, FrameCache, RETRY_AFTER, SourceId};
 use xma_video::image_file::ColourImage;
 use xma_video::open::{OpenOptions, open_source};
 use xma_video::{Frame, VideoError};
@@ -69,7 +84,7 @@ use crate::log::AppLog;
 use crate::panels::detail_view::DetailViewState;
 use crate::session::{Session, VideoLocation};
 use crate::settings::UiSettings;
-use crate::state::{AppState, Workspace};
+use crate::state::{AppState, Playback, Workspace};
 use crate::widgets::image_view::{DisplayImage, ImageStore};
 
 /// Default memory for decoded frames, in GB (GiB): the `FrameCacheGB` setting
@@ -180,7 +195,26 @@ pub struct ViewStates {
 enum SourceSlot {
     Opening,
     Open(SourceId),
-    Failed(String),
+    /// The view's message, and when to try again after an input/output error.
+    Failed(String, Option<Instant>),
+}
+
+/// Size and time of change of some of a source's files (`None`: could not be read).
+type Stamp = Vec<Option<(u64, SystemTime)>>;
+
+/// At most this many files of a sequence are looked at for a [`Stamp`].
+const STAMPED: usize = 16;
+
+/// The [`Stamp`] of `files` now: the first, the last and some evenly between.
+fn stamp(files: &[PathBuf]) -> Stamp {
+    let last = files.len().saturating_sub(1);
+    let n = files.len().min(STAMPED);
+    (0..n)
+        .map(|i| {
+            let m = std::fs::metadata(&files[i * last / (n - 1).max(1)]).ok()?;
+            Some((m.len(), m.modified().ok()?))
+        })
+        .collect()
 }
 
 enum StillSlot {
@@ -213,7 +247,7 @@ impl std::hash::Hash for Files {
 }
 
 /// A visual filter setting as a hashable key.
-type FilterKey = (i32, u32, u32, u32, u32);
+type FilterKey = (i32, u32, u32, u32, u32, u32);
 
 /// A filtered frame: which frame, whether mirrored, which filter.
 type FilteredKey = (ImageId, bool, FilterKey);
@@ -225,6 +259,7 @@ fn filter_key(f: &VisualFilter) -> FilterKey {
         f.img_wt.to_bits(),
         f.blur_wt.to_bits(),
         f.gamma.to_bits(),
+        f.strength().to_bits(),
     )
 }
 
@@ -246,14 +281,24 @@ enum DerivedSlot {
     Failed,
 }
 
+/// Number of frames passed while they were being read that are remembered per camera
+/// ([`Frames::stand_in`]).
+const PASSED_KEPT: usize = 16;
+
 /// Number of filtered frames kept.
 const FILTERED_KEPT: usize = 64;
 
 enum Done {
+    /// The files, their stamp from before they were opened, the source, and the [`Frames`]
+    /// video generation it was opened in (dropped when the files were replaced since).
     Opened(
         Arc<[PathBuf]>,
-        Result<Box<dyn xma_video::FrameSource>, String>,
+        Stamp,
+        Result<Box<dyn xma_video::FrameSource>, VideoError>,
+        u64,
     ),
+    /// Files of an open video changed on disk; the video generation as above.
+    Rewritten(u64),
     /// Camera, name, the decoded still, and the [`Frames`] still generation it was started
     /// in (a result from a project closed since is dropped).
     Still(
@@ -271,8 +316,33 @@ enum Done {
         Option<DisplayImage>,
         u64,
     ),
-    /// The colour image of one file of an image sequence (`None`: a grey file).
-    Colour(Arc<[PathBuf]>, ImageId, Result<Option<ColourImage>, String>),
+    /// What one file of an image sequence is; the video generation as above.
+    Colour(Arc<[PathBuf]>, ImageId, Looked, u64),
+}
+
+/// What decoding a file in colour gave.
+enum Looked {
+    Colour(ColourImage),
+    /// A colour file whose red, green and blue are equal everywhere.
+    EqualChannels,
+    /// A grey file, or one that cannot be read (the grey decode reports the error).
+    Grey,
+}
+
+fn look(path: &Path) -> Looked {
+    match xma_video::image_file::read_colour_image(path) {
+        Ok(Some(c))
+            if c.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[0] == p[1] && p[1] == p[2]) =>
+        {
+            Looked::EqualChannels
+        }
+        Ok(Some(c)) => Looked::Colour(c),
+        _ => Looked::Grey,
+    }
 }
 
 /// Where a derived image comes from.
@@ -309,6 +379,11 @@ pub struct Frames {
     repaint: Arc<Mutex<Option<egui::Context>>>,
     store: Option<ImageStore>,
     sources: HashMap<Files, SourceSlot>,
+    /// The stamp of each open source's files from when it was opened.
+    stamps: HashMap<Files, Stamp>,
+    /// Counts [`Frames::files_replaced`] and project closes: what was read from the files
+    /// for an older generation is dropped when it arrives.
+    video_generation: u64,
     /// Decoded stills by camera and name.
     stills: HashMap<(usize, String), StillSlot>,
     /// Counts project closes: a still decoded for an older generation is dropped when it
@@ -323,6 +398,11 @@ pub struct Frames {
     pending: Vec<Option<Pending>>,
     /// Per camera: when the wanted video frame was last requested (re-requested after 2 s).
     requested: Vec<Option<(ImageId, Instant)>>,
+    /// Per camera: the frames of the wanted video that were wanted before, not shown, since
+    /// the image shown was handed over; oldest first, at most [`PASSED_KEPT`].
+    passed: Vec<VecDeque<ImageId>>,
+    /// Per camera: when a frame that failed with an input/output error is asked for again.
+    retry: Vec<Option<Instant>>,
     logged: HashSet<String>,
     /// Interface state of every view.
     pub views: ViewStates,
@@ -344,16 +424,18 @@ pub struct Frames {
     /// Counts [`Frames::calibration_changed`] and project changes: a derived image
     /// computed for an older generation is dropped when it arrives.
     derived_generation: u64,
-    /// Per image-sequence source: whether its files are colour images (`None` while
-    /// the first one is being looked at).
+    /// Per image-sequence source: whether its files are colour images (`None` while no
+    /// colour was seen yet: each file shown is looked at).
     sequence_colour: HashMap<Files, Option<bool>>,
     /// Colour frames of colour image sequences, newest last. `None` for a file of a colour
-    /// sequence that has no colour image (a grey file, or one that cannot be read): it is
-    /// shown grey and not decoded again.
+    /// sequence that has no colour image (a grey file, one with equal channels, or one that
+    /// cannot be read): it is shown grey and not decoded again.
     colour_frames: VecDeque<(ImageId, Option<Arc<ColourImage>>)>,
     colour_decoding: HashSet<ImageId>,
     /// Per camera: the shown image is the colour one.
     shown_colour: Vec<bool>,
+    /// Per camera: the colour image of the wanted frame is on its way.
+    colour_due: Vec<bool>,
     /// Per camera: images handed for display (to the uploader, or headless, as shown).
     handed: Vec<u64>,
     /// Per trial and camera, its video's files ([`Frames::video_files_of`]).
@@ -362,12 +444,18 @@ pub struct Frames {
     /// run reaches is written to its texture on this thread before the views are drawn
     /// with its points ([`Frames::sync`]).
     in_step: bool,
+    /// The trial is being played.
+    playing: bool,
     /// Background reading of the trial's frames is allowed now: the `FrameCacheFill`
     /// setting is on and no job or tracking run reads frames ([`Frames::set_fill_allowed`]).
     fill_allowed: bool,
     /// The fill list given to each source: the 0-based first and last frame and the budget
     /// it was given under, so that it is given again only when one of them changes.
     fill_set: HashMap<SourceId, (usize, usize, usize)>,
+    /// The trials, with the bytes their frames need and the budget, for which the Console has
+    /// said that they do not fit: another need (a camera shown or hidden, another start or
+    /// end frame) or another budget is said again, the same is not.
+    told_full: HashSet<(usize, u64, usize)>,
     /// The trial whose frames were last given to fill: when another trial is filled, the
     /// videos the cameras no longer show are closed, so that their frames make room.
     fill_trial: Option<usize>,
@@ -400,6 +488,8 @@ impl Frames {
             repaint,
             store: None,
             sources: HashMap::new(),
+            stamps: HashMap::new(),
+            video_generation: 0,
             stills: HashMap::new(),
             still_generation: 0,
             tx,
@@ -408,6 +498,8 @@ impl Frames {
             flipped: Vec::new(),
             pending: Vec::new(),
             requested: Vec::new(),
+            passed: Vec::new(),
+            retry: Vec::new(),
             logged: HashSet::new(),
             views: ViewStates::default(),
             timings: Timings::default(),
@@ -424,11 +516,14 @@ impl Frames {
             colour_frames: VecDeque::new(),
             colour_decoding: HashSet::new(),
             shown_colour: Vec::new(),
+            colour_due: Vec::new(),
             handed: Vec::new(),
             video_files: HashMap::new(),
             in_step: false,
+            playing: false,
             fill_allowed: false,
             fill_set: HashMap::new(),
+            told_full: HashSet::new(),
             fill_trial: None,
         }
     }
@@ -492,9 +587,12 @@ impl Frames {
         self.flipped = vec![false; n];
         self.pending = (0..n).map(|_| None).collect();
         self.requested = vec![None; n];
+        self.passed = vec![VecDeque::new(); n];
+        self.retry = vec![None; n];
         self.last_frame = vec![None; n];
         self.shown_filter = vec![None; n];
         self.shown_colour = vec![false; n];
+        self.colour_due = vec![false; n];
         self.handed = vec![0; n];
         self.views.cameras = cams.iter().map(|c| CameraViewState::new(c)).collect();
         self.views.details = cams.iter().map(|c| DetailViewState::new(c)).collect();
@@ -502,14 +600,9 @@ impl Frames {
 
     /// The project was closed: every source and texture goes.
     pub fn project_closed(&mut self) {
-        for slot in self.sources.values() {
-            if let SourceSlot::Open(id) = slot {
-                self.cache.remove_source(*id);
-            }
-        }
-        self.sources.clear();
-        self.fill_set.clear();
+        self.close_videos();
         self.fill_trial = None;
+        self.told_full.clear();
         self.stills.clear();
         self.still_generation += 1;
         if let Some(store) = &self.store {
@@ -521,14 +614,13 @@ impl Frames {
         self.flipped.clear();
         self.pending.clear();
         self.requested.clear();
+        self.passed.clear();
+        self.retry.clear();
         self.last_frame.clear();
         self.shown_filter.clear();
-        self.filtered.clear();
         self.clear_derived();
-        self.sequence_colour.clear();
-        self.colour_frames.clear();
-        self.colour_decoding.clear();
         self.shown_colour.clear();
+        self.colour_due.clear();
         self.handed.clear();
         self.video_files.clear();
         // The 3D world view keeps its viewpoint, as the C++ widget does.
@@ -536,6 +628,79 @@ impl Frames {
         self.views = ViewStates::default();
         self.views.meshes.orbit = orbit;
         self.logged.clear();
+    }
+
+    /// Closes every video and drops all that was made from its files: the decoded, filtered
+    /// and colour frames, and what is still being read.
+    fn close_videos(&mut self) {
+        for slot in self.sources.values() {
+            if let SourceSlot::Open(id) = slot {
+                self.cache.remove_source(*id);
+            }
+        }
+        self.sources.clear();
+        self.stamps.clear();
+        self.video_generation += 1;
+        self.fill_set.clear();
+        self.filtered.clear();
+        self.sequence_colour.clear();
+        self.colour_frames.clear();
+        self.colour_decoding.clear();
+    }
+
+    /// The files of a trial's videos were replaced or written again, perhaps under the same
+    /// names: every video is closed, its frames leave the memory, and what the views show is
+    /// read again.
+    pub fn files_replaced(&mut self) {
+        self.close_videos();
+        for c in 0..self.cameras.len() {
+            if matches!(self.cameras[c].want, Some(ImageId::Video { .. })) {
+                self.cameras[c] = CameraImage::default();
+                self.requested[c] = None;
+                self.passed[c].clear();
+                self.retry[c] = None;
+                if let Some(store) = &self.store {
+                    store.remove(Self::image_key(c));
+                }
+            }
+        }
+        self.wake();
+    }
+
+    /// Compares size and time of change of the files the views show with those from when
+    /// they were opened, on a worker thread (a network share can be slow); if they differ,
+    /// another program wrote them and they are read again ([`Frames::files_replaced`]).
+    /// Called when the window gets the keyboard, when a view goes back to files that are
+    /// open, and after a job of this program that writes images.
+    pub fn check_files(&self) {
+        let mut open: Vec<(Arc<[PathBuf]>, Stamp)> = Vec::new();
+        for cam in &self.cameras {
+            if let Some(ImageId::Video { files, .. }) = &cam.want
+                && let Some(s) = self.stamps.get(&Files::of(files))
+            {
+                open.push((files.clone(), s.clone()));
+            }
+        }
+        if open.is_empty() {
+            return;
+        }
+        let (tx, repaint, generation) =
+            (self.tx.clone(), self.repaint.clone(), self.video_generation);
+        let _ = std::thread::Builder::new()
+            .name("xma-check-files".into())
+            .spawn(move || {
+                // A file that cannot be looked at now has not been written.
+                let changed = open.iter().any(|(files, old)| {
+                    let now = stamp(files);
+                    now.iter().zip(old).any(|(n, o)| n.is_some() && n != o)
+                });
+                if changed {
+                    let _ = tx.send(Done::Rewritten(generation));
+                    if let Some(ctx) = repaint.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                }
+            });
     }
 
     /// Drops every derived image (undistorted grid and calibration images, maps) and the
@@ -586,6 +751,7 @@ impl Frames {
     #[must_use]
     pub fn settled(&self) -> bool {
         self.pending.iter().all(Option::is_none)
+            && !self.colour_due.contains(&true)
             && self
                 .cameras
                 .iter()
@@ -703,7 +869,7 @@ impl Frames {
     /// frame shown and going forward, then from the start frame (forward reads suit the
     /// formats that are slow to seek). Given again only when the source, the range or the
     /// budget changes, not when the frame shown changes. Ledger U178.
-    fn plan_fill(&mut self, doc: &Document, state: &AppState) {
+    fn plan_fill(&mut self, doc: &Document, state: &AppState, log: &AppLog) {
         let mut wanted: HashMap<SourceId, ((usize, usize, usize), usize)> = HashMap::new();
         let trial = state
             .active_trial
@@ -726,11 +892,27 @@ impl Frames {
             let first = trial.start_frame - 1;
             let last = (trial.end_frame - 1).min(trial.n_frames - 1);
             let budget = self.cache.budget();
+            let mut opening = false;
             for cam in &self.cameras {
-                if let Some(ImageId::Video { files, frame }) = &cam.want
-                    && let Some(SourceSlot::Open(id)) = self.sources.get(&Files::of(files))
-                {
-                    wanted.insert(*id, ((first, last, budget), *frame));
+                if let Some(ImageId::Video { files, frame }) = &cam.want {
+                    match self.sources.get(&Files::of(files)) {
+                        Some(SourceSlot::Open(id)) => {
+                            wanted.insert(*id, ((first, last, budget), *frame));
+                        }
+                        Some(SourceSlot::Failed(..)) => {}
+                        Some(SourceSlot::Opening) | None => opening = true,
+                    }
+                }
+            }
+            // The videos open one after the other: counted when all are there (or cannot be
+            // opened), so that the need given is that of every camera shown.
+            if !opening {
+                let need = wanted
+                    .keys()
+                    .filter_map(|id| self.cache.range_bytes(*id, first, last))
+                    .fold(0, u64::saturating_add);
+                if need > budget as u64 && self.told_full.insert((t, need, budget)) {
+                    log.info(does_not_fit(&trial.name, need, budget as u64));
                 }
             }
         }
@@ -770,10 +952,12 @@ impl Frames {
             .collect();
         let cache = &self.cache;
         let fill_set = &mut self.fill_set;
+        let stamps = &mut self.stamps;
         self.sources.retain(|files, slot| match slot {
             SourceSlot::Open(id) if !shown.contains(files) => {
                 cache.remove_source(*id);
                 fill_set.remove(id);
+                stamps.remove(files);
                 false
             }
             _ => true,
@@ -793,8 +977,10 @@ impl Frames {
         let Some(doc) = doc else {
             return;
         };
-        // Image::loadTexture: the visual filter in marker tracking, unless "hide all".
+        // Image::loadTexture: the visual filter in marker tracking, unless "hide all". At
+        // strength 0 it counts as off: the views show the images as recorded.
         self.filter = (settings.visual_filter_enabled
+            && settings.visual_filter_percent() > 0
             && state.workspace == Workspace::MarkerTracking
             && !settings.trial_draw_hide_all)
             .then_some(VisualFilter {
@@ -803,21 +989,30 @@ impl Frames {
                 img_wt: settings.visual_filter_img_wt,
                 blur_wt: settings.visual_filter_blur_wt,
                 gamma: settings.visual_filter_gamma,
+                strength: settings.visual_filter_fraction(),
             });
         if self.cameras.len() != doc.project().cameras.len() {
             self.project_opened(doc);
         }
         self.in_step = state.disable_draw;
+        self.playing = state.playback != Playback::Stopped;
+        // The user comes back from another program, which may have written the files.
+        let mut check = self.window_focused();
         for camera in 0..self.cameras.len() {
             let want = Self::wanted_with(doc, state, camera, |t, c| {
                 self.video_files_of(session, t, c)
             });
             if want != self.cameras[camera].want {
+                check |= files_of(want.as_ref()) != files_of(self.cameras[camera].want.as_ref());
                 self.want_changed(camera, want.as_ref());
                 self.cameras[camera].want = want;
                 self.cameras[camera].failed = false;
                 self.cameras[camera].message = None;
+                self.retry[camera] = None;
             }
+        }
+        if check && !self.in_step {
+            self.check_files();
         }
         self.filter_now(doc);
         for camera in 0..self.cameras.len() {
@@ -825,7 +1020,7 @@ impl Frames {
             self.serve(doc, camera, flip, log);
             self.check_uploaded(camera);
         }
-        self.plan_fill(doc, state);
+        self.plan_fill(doc, state, log);
     }
 
     /// [`Session::video_files`] of `trial` and `camera`, made again only when what it is
@@ -878,6 +1073,23 @@ impl Frames {
             _ => Step::Jump,
         };
         self.last_frame[camera] = frame;
+        // The frame passed may still arrive (`stand_in`).
+        let old = self.cameras[camera].want.as_ref();
+        if want.is_none()
+            || want == self.cameras[camera].shown.as_ref()
+            || files_of(old) != files_of(want)
+        {
+            self.passed[camera].clear();
+        } else if let Some(old @ ImageId::Video { .. }) = old
+            && self.cameras[camera].shown.as_ref() != Some(old)
+        {
+            let passed = &mut self.passed[camera];
+            passed.retain(|p| p != old);
+            passed.push_back(old.clone());
+            while passed.len() > PASSED_KEPT {
+                passed.pop_front();
+            }
+        }
         // Back to the image already in the texture: nothing to wait for.
         if want.is_some() && want == self.cameras[camera].shown.as_ref() {
             self.pending[camera] = None;
@@ -895,7 +1107,18 @@ impl Frames {
     fn collect_done(&mut self, doc: Option<&Document>, log: &AppLog) {
         while let Ok(done) = self.rx.try_recv() {
             match done {
-                Done::Opened(files, Ok(source)) => {
+                Done::Opened(_, _, _, generation)
+                | Done::Colour(_, _, _, generation)
+                | Done::Rewritten(generation)
+                    if generation != self.video_generation => {}
+                Done::Rewritten(_) => {
+                    log.info(
+                        "The image or video files changed on disk; they are read again."
+                            .to_string(),
+                    );
+                    self.files_replaced();
+                }
+                Done::Opened(files, stamp, Ok(source), _) => {
                     let id = self.cache.add_source(source);
                     // Closed meanwhile, or opened already by `read_now` (the tracker).
                     if doc.is_none()
@@ -907,14 +1130,17 @@ impl Frames {
                         self.cache.remove_source(id);
                         continue;
                     }
+                    self.stamps.insert(Files::of(&files), stamp);
                     self.sources.insert(Files(files), SourceSlot::Open(id));
                 }
-                Done::Opened(files, Err(_))
+                Done::Opened(files, _, Err(_), _)
                     if matches!(
                         self.sources.get(&Files::of(&files)),
                         Some(SourceSlot::Open(_))
                     ) => {}
-                Done::Opened(files, Err(e)) => {
+                Done::Opened(files, _, Err(e), _) => {
+                    let retry = e.may_recover().then(|| Instant::now() + RETRY_AFTER);
+                    let e = describe_open_error(&e);
                     let first = files
                         .first()
                         .map_or(String::new(), |f| f.display().to_string());
@@ -932,7 +1158,8 @@ impl Frames {
                     } else {
                         format!("Cannot open {name}")
                     };
-                    self.sources.insert(Files(files), SourceSlot::Failed(view));
+                    self.sources
+                        .insert(Files(files), SourceSlot::Failed(view, retry));
                 }
                 Done::Still(_, _, _, generation) if generation != self.still_generation => {}
                 Done::Still(camera, name, Ok((frame, colour)), _) => {
@@ -946,22 +1173,22 @@ impl Frames {
                     self.log_once(log, msg.clone());
                     self.stills.insert((camera, name), StillSlot::Failed(msg));
                 }
-                Done::Colour(files, id, r) => {
+                Done::Colour(files, id, looked, _) => {
                     self.colour_decoding.remove(&id);
-                    // A file that cannot be read is shown grey (the grey decode reports
-                    // the error). In a colour sequence, a file with no colour image (grey,
-                    // or unreadable) is remembered as such, so that it is shown grey and
-                    // not decoded again.
-                    let colour = match r {
-                        Ok(Some(c)) => {
-                            self.sequence_colour.insert(Files(files), Some(true));
+                    // A file with no colour is remembered as such, so that it is shown grey
+                    // and not decoded again. (One with equal channels says nothing about the
+                    // others: a sequence in colour can begin with a black frame.)
+                    let seen = self.sequence_colour.entry(Files(files)).or_insert(None);
+                    let colour = match looked {
+                        Looked::Colour(c) => {
+                            *seen = Some(true);
                             Some(Arc::new(c))
                         }
-                        _ if self.sequence_colour.get(&Files::of(&files)) != Some(&Some(true)) => {
-                            self.sequence_colour.insert(Files(files), Some(false));
+                        Looked::Grey if *seen != Some(true) => {
+                            *seen = Some(false);
                             continue;
                         }
-                        _ => None,
+                        Looked::EqualChannels | Looked::Grey => None,
                     };
                     self.colour_frames.push_back((id, colour));
                     while self.colour_frames.len() > COLOUR_KEPT {
@@ -1011,8 +1238,28 @@ impl Frames {
         }
     }
 
+    /// Wakes the window after `t`, to try again what failed.
+    fn wake_after(&self, t: Duration) {
+        if let Some(ctx) = self
+            .repaint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            ctx.request_repaint_after_for(t, egui::ViewportId::ROOT);
+        }
+    }
+
+    /// Whether the window got the keyboard in this frame.
+    fn window_focused(&self) -> bool {
+        let ctx = self.repaint.lock().unwrap_or_else(|e| e.into_inner());
+        ctx.as_ref()
+            .is_some_and(|ctx| ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))))
+    }
+
     /// Asks for camera `camera`'s wanted image and uploads it when it is there.
     fn serve(&mut self, doc: &Document, camera: usize, flip: bool, log: &AppLog) {
+        self.colour_due[camera] = false;
         let Some(want) = self.cameras[camera].want.clone() else {
             if self.cameras[camera].shown.take().is_some()
                 && let Some(store) = &self.store
@@ -1027,59 +1274,65 @@ impl Frames {
         };
         let fkey = filter.as_ref().map(filter_key);
         // Image::loadTexture: a colour file is shown in colour unless the visual filter
-        // applies. Only image sequences carry colour among the video sources.
+        // applies. Only image sequences carry colour among the video sources. Not during a
+        // run, whose frames would be gone before their colour is there.
         let seq_colour = match (&want, filter) {
-            (ImageId::Video { files, .. }, None) => self.sequence_is_colour(files),
+            (ImageId::Video { files, .. }, None) if !self.in_step => self.sequence_is_colour(files),
             _ => Some(false),
         };
+        // The colour image of a video frame: `None` while it is not known whether there is
+        // one, `Some(None)` when there is none and the frame is shown grey.
+        let video_colour = if seq_colour == Some(false) {
+            Some(None)
+        } else {
+            let mut known = self.colour_frames.iter();
+            known.find(|(k, _)| *k == want).map(|(_, c)| c.clone())
+        };
         // What would be shown now: for a still, its colour image when it has one (stills are
-        // never filtered); for a video frame, the sequence's colour.
+        // never filtered); for a video frame, the colour image when it is there.
         let want_colour = match &want {
             ImageId::Still { camera, name } => matches!(
                 self.stills.get(&(*camera, name.clone())),
                 Some(StillSlot::Ready(_, Some(_)))
             ),
-            // A file of a colour sequence known to have no colour image is shown grey.
-            ImageId::Video { .. } => {
-                seq_colour == Some(true)
-                    && !self
-                        .colour_frames
-                        .iter()
-                        .any(|(k, c)| *k == want && c.is_none())
-            }
+            ImageId::Video { .. } => matches!(video_colour, Some(Some(_))),
         };
-        if self.cameras[camera].shown.as_ref() == Some(&want)
+        let shown = self.cameras[camera].shown.as_ref() == Some(&want)
             && self.flipped[camera] == flip
-            && self.shown_filter[camera] == fkey
-            && self.shown_colour[camera] == want_colour
-        {
+            && self.shown_filter[camera] == fkey;
+        if shown && video_colour.is_some() && self.shown_colour[camera] == want_colour {
             return;
         }
         if self.cameras[camera].failed {
-            return;
+            match self.retry[camera] {
+                Some(t) if Instant::now() >= t => {
+                    self.retry[camera] = None;
+                    self.requested[camera] = None;
+                    self.cameras[camera].failed = false;
+                }
+                Some(t) => {
+                    self.wake_after(t.saturating_duration_since(Instant::now()));
+                    return;
+                }
+                None => return,
+            }
         }
         let (frame, colour): (Option<Arc<Frame>>, Option<Arc<ColourImage>>) = match &want {
             ImageId::Video { files, frame } => {
                 let f = self.video_frame(camera, files, *frame, log);
-                let c = match (&f, seq_colour) {
-                    (Some(_), None) => {
-                        // Not known yet: look at this file in colour; grey meanwhile.
-                        self.start_colour(files, &want, *frame);
-                        None
+                if f.is_some() && video_colour.is_none() {
+                    // Grey until the colour image is there.
+                    self.start_colour(files, &want, *frame);
+                    self.colour_due[camera] = seq_colour == Some(true);
+                    if shown {
+                        return;
                     }
-                    (Some(_), Some(true)) => {
-                        match self.colour_frames.iter().find(|(k, _)| *k == want) {
-                            // `None`: a file with no colour image, shown grey.
-                            Some((_, c)) => c.clone(),
-                            None => {
-                                self.start_colour(files, &want, *frame);
-                                return;
-                            }
-                        }
+                    // Playing waits for the views: no flicker between grey and colour.
+                    if self.colour_due[camera] && self.playing {
+                        return;
                     }
-                    _ => None,
-                };
-                (f, c)
+                }
+                (f, video_colour.flatten())
             }
             ImageId::Still { name, .. } => match self.still(doc, camera, name) {
                 Some((f, c)) => (Some(f), c),
@@ -1094,17 +1347,45 @@ impl Frames {
                     store.remove(Self::image_key(camera));
                 }
                 self.pending[camera] = None;
+            } else if self.cameras[camera].message.is_none()
+                && !self.cameras[camera].failed
+                && let Some((id, frame)) = self.stand_in(camera)
+            {
+                let colour = self.colour_frames.iter().find(|(k, _)| *k == id);
+                let colour = colour.and_then(|(_, c)| c.clone());
+                self.hand_over(camera, id, &frame, colour, flip, log);
             }
             return;
         };
+        self.hand_over(camera, want, &frame, colour, flip, log);
+    }
+
+    /// Hands image `id` of camera `camera`, decoded as `frame` (and `colour`), to the
+    /// uploader, filtered when the visual filter applies: the wanted image, or one shown
+    /// until that is there ([`Frames::stand_in`]).
+    fn hand_over(
+        &mut self,
+        camera: usize,
+        id: ImageId,
+        frame: &Arc<Frame>,
+        colour: Option<Arc<ColourImage>>,
+        flip: bool,
+        log: &AppLog,
+    ) {
+        let filter = match id {
+            ImageId::Video { .. } => self.filter,
+            ImageId::Still { .. } => None,
+        };
+        let fkey = filter.as_ref().map(filter_key);
+        let wanted = self.cameras[camera].want.as_ref() == Some(&id);
         let colour_shown = filter.is_none() && colour.is_some();
         let filtered = if let (Some(f), Some(k)) = (filter, fkey) {
-            let key = (want.clone(), flip, k);
+            let key = (id.clone(), flip, k);
             Some(match self.filtered.iter().find(|(kk, _)| *kk == key) {
                 Some((_, px)) => px.clone(),
                 None => {
                     // Decoded since `filter_now` looked: filtered here.
-                    let px = Arc::new(filter_frame(&frame, flip, f));
+                    let px = Arc::new(filter_frame(frame, flip, f));
                     self.keep_filtered(key, px.clone());
                     px
                 }
@@ -1112,7 +1393,7 @@ impl Frames {
         } else {
             None
         };
-        let image = display_image(&frame, colour.as_ref(), filtered, flip);
+        let image = display_image(frame, colour.as_ref(), filtered, flip);
         // An image the texture store refuses (larger than the graphics device's largest
         // texture): no image, only its message, as for a source that cannot be read.
         if let Some(store) = &self.store
@@ -1121,6 +1402,7 @@ impl Frames {
             self.log_once(log, format!("Camera {}: {e}", camera + 1));
             self.cameras[camera].message = Some(e);
             self.cameras[camera].failed = true;
+            self.passed[camera].clear();
             if self.cameras[camera].shown.take().is_some()
                 && let Some(store) = &self.store
             {
@@ -1136,23 +1418,30 @@ impl Frames {
                 // During a run the view is drawn with the points of this frame: its image
                 // is in the texture before the frame is drawn, as XMALab draws each frame
                 // the run reaches.
-                if let Err(e) = store.upload_now_tagged(key, image, image_tag(&want)) {
+                if let Err(e) = store.upload_now_tagged(key, image, image_tag(&id)) {
                     self.log_once(log, format!("Camera {}: {e}", camera + 1));
                 }
             } else {
-                store.upload_tagged(key, image, image_tag(&want));
+                store.upload_tagged(key, image, image_tag(&id));
             }
-            if let Some(p) = &mut self.pending[camera]
+            if wanted
+                && let Some(p) = &mut self.pending[camera]
                 && p.handed.is_none()
             {
                 p.handed = Some((p.since.elapsed().as_secs_f64(), generation));
             }
-        } else if let Some(p) = self.pending[camera].take() {
+        } else if wanted && let Some(p) = self.pending[camera].take() {
             let t = p.since.elapsed().as_secs_f64();
             self.push_sample(camera, p.step, p.frame, t, t);
         }
+        // Frames asked for before this one are not shown after it.
+        if wanted {
+            self.passed[camera].clear();
+        } else if let Some(i) = self.passed[camera].iter().position(|p| *p == id) {
+            self.passed[camera].drain(..=i);
+        }
         self.handed[camera] += 1;
-        self.cameras[camera].shown = Some(want);
+        self.cameras[camera].shown = Some(id);
         self.flipped[camera] = flip;
         self.shown_filter[camera] = fkey;
         self.shown_colour[camera] = colour_shown;
@@ -1174,26 +1463,27 @@ impl Frames {
             .unwrap_or(None)
     }
 
-    /// Decodes one file of an image sequence in colour on a worker thread.
+    /// Decodes one file of an image sequence in colour on a worker thread, if fewer than one
+    /// per camera are being decoded (while the frame changes faster, frames are left out).
     fn start_colour(&mut self, files: &Arc<[PathBuf]>, id: &ImageId, frame: usize) {
-        if !self.colour_decoding.insert(id.clone()) {
+        if self.colour_decoding.contains(id) || self.colour_decoding.len() >= self.cameras.len() {
             return;
         }
-        self.sequence_colour.entry(Files::of(files)).or_insert(None);
+        self.colour_decoding.insert(id.clone());
         let Some(path) = files.get(frame).or_else(|| files.first()).cloned() else {
             return;
         };
-        let (tx, repaint, files, id) = (
+        let (tx, repaint, files, id, generation) = (
             self.tx.clone(),
             self.repaint.clone(),
             files.clone(),
             id.clone(),
+            self.video_generation,
         );
         let _ = std::thread::Builder::new()
             .name("xma-decode-colour".into())
             .spawn(move || {
-                let r = xma_video::image_file::read_colour_image(&path).map_err(|e| e.to_string());
-                let _ = tx.send(Done::Colour(files, id, r));
+                let _ = tx.send(Done::Colour(files, id, look(&path), generation));
                 if let Some(ctx) = repaint.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                 }
@@ -1265,20 +1555,23 @@ impl Frames {
             let Some(want) = self.cameras[camera].want.clone() else {
                 continue;
             };
-            let ImageId::Video { files, frame } = &want else {
-                continue;
-            };
-            let (files, frame) = (files.clone(), *frame);
             let flip = doc.project().cameras[camera].flipped;
-            let key = (want.clone(), flip, fkey);
+            let mut key = (want, flip, fkey);
             if self.filtered.iter().any(|(k, _)| *k == key) {
                 continue;
             }
-            let Some(SourceSlot::Open(id)) = self.sources.get(&Files::of(&files)) else {
-                continue;
+            let frame = match self.arrived(&key.0) {
+                Some(f) => f,
+                None => match self.stand_in(camera) {
+                    Some((id, f)) => {
+                        key.0 = id;
+                        f
+                    }
+                    None => continue,
+                },
             };
-            if let Some(Ok(f)) = self.cache.peek(*id, frame) {
-                jobs.push((key, f, flip));
+            if !self.filtered.iter().any(|(k, _)| *k == key) {
+                jobs.push((key, frame, flip));
             }
         }
         let done: Vec<(FilteredKey, Frame)> = std::thread::scope(|s| {
@@ -1293,7 +1586,37 @@ impl Frames {
         }
     }
 
+    /// The decoded video frame `id` if it is in the cache; asks for nothing.
+    fn arrived(&self, id: &ImageId) -> Option<Arc<Frame>> {
+        let ImageId::Video { files, frame } = id else {
+            return None;
+        };
+        match self.sources.get(&Files::of(files)) {
+            Some(SourceSlot::Open(source)) => self.cache.peek(*source, *frame)?.ok(),
+            _ => None,
+        }
+    }
+
+    /// What `camera` shows while its wanted frame is being read: the newest of the frames
+    /// asked for after the one shown that has arrived. `None` when there is none, when the
+    /// wanted frame is shown, while playing (which waits for each frame) and during a
+    /// tracking run (whose frames are drawn with their own points). A frame of a colour
+    /// sequence is shown grey, as one in memory is while the slider passes over it.
+    fn stand_in(&self, camera: usize) -> Option<(ImageId, Arc<Frame>)> {
+        let c = &self.cameras[camera];
+        if self.in_step || self.playing || c.shown == c.want {
+            return None;
+        }
+        self.passed[camera]
+            .iter()
+            .rev()
+            .find_map(|id| Some((id.clone(), self.arrived(id)?)))
+    }
+
+    /// Keeps a filtered frame. Those made with other filter settings are dropped: they will
+    /// not be shown, and moving the strength slider makes one for every position.
     fn keep_filtered(&mut self, key: FilteredKey, px: Arc<Frame>) {
+        self.filtered.retain(|(k, _)| k.2 == key.2);
         self.filtered.push_back((key, px));
         while self.filtered.len() > FILTERED_KEPT {
             self.filtered.pop_front();
@@ -1396,7 +1719,9 @@ impl Frames {
         let now = store
             .info(Self::image_key(camera))
             .map_or(0, |i| i.generation);
-        if now != generation {
+        // The image of a frame passed on the way (`stand_in`) can reach the texture first.
+        let tag = store.info(Self::image_key(camera)).map_or(0, |i| i.tag);
+        if now != generation && tag == p.frame as u64 + 1 {
             let (step, frame) = (p.step, p.frame);
             let t = p.since.elapsed().as_secs_f64();
             self.pending[camera] = None;
@@ -1426,17 +1751,27 @@ impl Frames {
         log: &AppLog,
     ) -> Option<Arc<Frame>> {
         let id = match self.sources.get(&Files::of(files)) {
-            None => {
+            Some(SourceSlot::Failed(msg, retry)) if retry.is_none_or(|t| Instant::now() < t) => {
+                self.cameras[camera].message = Some(msg.clone());
+                if let Some(t) = retry {
+                    self.wake_after(t.saturating_duration_since(Instant::now()));
+                }
+                return None;
+            }
+            // Not opened yet, or tried again.
+            None | Some(SourceSlot::Failed(..)) => {
                 self.sources.insert(Files::of(files), SourceSlot::Opening);
                 let tx = self.tx.clone();
                 let f = files.clone();
                 let opts = self.open_options.clone();
+                let generation = self.video_generation;
                 let repaint = self.repaint.clone();
                 let spawned = std::thread::Builder::new()
                     .name("xma-open-video".into())
                     .spawn(move || {
-                        let r = open_source(&f, &opts).map_err(|e| describe_open_error(&e));
-                        let _ = tx.send(Done::Opened(f, r));
+                        let stamp = stamp(&f);
+                        let r = open_source(&f, &opts);
+                        let _ = tx.send(Done::Opened(f, stamp, r, generation));
                         if let Some(ctx) =
                             repaint.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                         {
@@ -1446,18 +1781,16 @@ impl Frames {
                 if spawned.is_err() {
                     self.sources.insert(
                         Files::of(files),
-                        SourceSlot::Failed("Cannot start a thread to open the video".into()),
+                        SourceSlot::Failed("Cannot start a thread to open the video".into(), None),
                     );
                 }
                 return None;
             }
             Some(SourceSlot::Opening) => return None,
-            Some(SourceSlot::Failed(msg)) => {
-                self.cameras[camera].message = Some(msg.clone());
-                return None;
-            }
             Some(SourceSlot::Open(id)) => *id,
         };
+        // Opened after it could not be.
+        self.cameras[camera].message = None;
         let want = ImageId::Video {
             files: files.clone(),
             frame,
@@ -1487,6 +1820,10 @@ impl Frames {
                     ),
                 );
                 self.cameras[camera].failed = true;
+                // No picture while it is tried again either.
+                self.passed[camera].clear();
+                self.retry[camera] = matches!(&e, CacheError::Read(e) if e.may_recover())
+                    .then(|| Instant::now() + RETRY_AFTER);
                 if self.cameras[camera].shown.take().is_some()
                     && let Some(store) = &self.store
                 {
@@ -1553,17 +1890,34 @@ impl Frames {
         let key = Files(files.into());
         let id = match self.sources.get(&key) {
             Some(SourceSlot::Open(id)) => *id,
-            Some(SourceSlot::Failed(msg)) => return Err(msg.clone()),
-            Some(SourceSlot::Opening) | None => {
+            Some(SourceSlot::Failed(msg, retry)) if retry.is_none_or(|t| Instant::now() < t) => {
+                return Err(msg.clone());
+            }
+            Some(SourceSlot::Opening | SourceSlot::Failed(..)) | None => {
+                let stamp = stamp(files);
                 let source =
                     open_source(files, &self.open_options).map_err(|e| describe_open_error(&e))?;
                 let id = self.cache.add_source(source);
+                self.stamps.insert(key.clone(), stamp);
                 self.sources.insert(key, SourceSlot::Open(id));
                 id
             }
         };
         self.cache.get(id, frame).map_err(|e| e.to_string())
     }
+}
+
+/// The Console line for a trial whose frames need `need` bytes when the cache may hold
+/// `budget`: GB as the setting counts them, the need rounded up to a tenth.
+fn does_not_fit(trial: &str, need: u64, budget: u64) -> String {
+    let gb = f64::from(1u32 << 30);
+    format!(
+        "The images of trial {trial} need {:.1} GB of memory, more than the {} GB set for \
+         decoded frames (Settings, General). The frames that do not fit are read from disk \
+         again when they are shown.",
+        (need as f64 / gb * 10.0).ceil() / 10.0,
+        budget as f64 / gb,
+    )
 }
 
 /// The visual filter of a frame (`Image::loadTexture` with `FilterImage::run`): the 8-bit
@@ -1627,6 +1981,14 @@ fn display_image(
         }
     } else {
         DisplayImage::gray_shared(frame.clone(), flip)
+    }
+}
+
+/// The files of a video frame.
+fn files_of(id: Option<&ImageId>) -> Option<&Arc<[PathBuf]>> {
+    match id? {
+        ImageId::Video { files, .. } => Some(files),
+        ImageId::Still { .. } => None,
     }
 }
 

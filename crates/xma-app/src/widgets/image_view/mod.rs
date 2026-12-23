@@ -116,7 +116,9 @@ use render::{DrawParams, ImageCallback, Uniforms, ViewGpu};
 pub enum ImageViewEvent {
     /// A mouse button went down over the view (Qt's `mousePressEvent`). The
     /// second press of a double click is reported as [`Self::DoubleClicked`]
-    /// instead, as Qt does. Any press makes the camera active in XMALab.
+    /// instead, as Qt does. Any press makes the camera active in XMALab. A left press
+    /// that only closes an open menu or drop-down list is not reported
+    /// ([`crate::widgets::popups`]).
     Pressed {
         button: PointerButton,
         modifiers: Modifiers,
@@ -327,6 +329,7 @@ fn handle_input(
 ) {
     let rect = response.rect;
     let over = response.contains_pointer();
+    let closes_popup = crate::widgets::popups::was_open(ui.ctx());
     let (line_speed, dbl_delay, click_dist) = ui.ctx().options(|o| {
         (
             o.input_options.line_scroll_speed,
@@ -362,6 +365,9 @@ fn handle_input(
             } => {
                 pointer = Some(pos);
                 if !(over && rect.contains(pos)) {
+                    continue;
+                }
+                if closes_popup && button == PointerButton::Primary {
                     continue;
                 }
                 let idx = button_index(button);

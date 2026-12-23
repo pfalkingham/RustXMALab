@@ -48,7 +48,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::bytes::{i32_at, read_at, row_starts, u16_at, u32_at};
+use crate::bytes::{i32_at, read_at, read_open, row_starts, u16_at, u32_at};
 use crate::convert::gray_of;
 use crate::image_file::decode_jpeg_frame;
 use crate::{Frame, FrameSource, Pixels, SourceInfo, SourceKind, VideoCompat, VideoError};
@@ -254,7 +254,8 @@ impl AviSource {
         if entry.len == 0 {
             return Err(self.decode_err(index, "empty frame chunk"));
         }
-        read_at(&mut self.file, entry.offset, entry.len as usize).map_err(|e| VideoError::Io {
+        let len = entry.len as usize;
+        read_open(&mut self.file, &self.path, entry.offset, len).map_err(|e| VideoError::Io {
             path: self.path.clone(),
             source: e,
         })

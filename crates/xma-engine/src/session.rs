@@ -181,6 +181,10 @@ pub struct Session {
     /// Replaces `cv::findChessboardCorners` when set (tests that supply the corners of
     /// synthetic images); `None`: `xma_vision`'s routine. Not part of undo.
     pub chessboard_detector: Option<crate::calibration::ChessboardDetector>,
+    /// "Disable searching and relinking for images": the edits that read another project
+    /// file read it with [`crate::OpenOptions::disable_image_search`] set to this. The window
+    /// sets it from its settings before such an edit. Not part of undo.
+    pub disable_image_search: bool,
 }
 
 impl Session {
@@ -222,6 +226,7 @@ impl Session {
             rng: CRand::new(1),
             checkerboard_manual: project.algorithm_settings.disable_checkerboard_detection,
             chessboard_detector: None,
+            disable_image_search: false,
         }
     }
 

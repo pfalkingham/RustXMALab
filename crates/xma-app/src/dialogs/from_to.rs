@@ -8,6 +8,9 @@
 //!   end frame), 1-based as the C++ shows them.
 //! - `frameFormat` (row 2, shown only `withFormat`): "jpg" (checked), "tif", "avi".
 //! - `frameFilter` (row 3, shown only `withFilter`): "unfiltered" (checked), "filtered".
+//!   Not in `FromToDialog.ui` (new in this program, ledger U193): right of "filtered", and
+//!   there only while it is chosen, the check box "follow the Display Options strength
+//!   (N %)", unticked each time the dialog opens. N is the "Strength" slider's value.
 //! - Row 4: a spacer, "Cancel", "OK".
 //!
 //! The Points panel uses it without the two optional rows (E18, E21, E22); the format and
@@ -54,6 +57,20 @@ pub struct FromTo {
     pub format: ImageFormat,
     /// `radioFiltered` checked.
     pub filtered: bool,
+    /// "follow the Display Options strength" ticked (new, ledger U193). It keeps its value
+    /// while "unfiltered" hides the box; [`FromTo::follows_strength`] is what counts.
+    pub follow_strength: bool,
+}
+
+/// Hover text of "follow the Display Options strength".
+pub const FOLLOW_STRENGTH_TIP: &str = "Ticked: the filter is applied as strongly as the \
+    Strength slider in Display Options is set, so the exported images match the views. \
+    Unticked: the full filter.";
+
+/// The check box's label, with the strength in percent.
+#[must_use]
+pub fn follow_strength_label(percent: u32) -> String {
+    format!("follow the Display Options strength ({percent} %)")
 }
 
 /// What the buttons did.
@@ -78,7 +95,15 @@ impl FromTo {
             with_filter,
             format: ImageFormat::Jpg,
             filtered: false,
+            follow_strength: false,
         }
+    }
+
+    /// The filter is to be as strong as Display Options says: "filtered" is chosen and the
+    /// box beside it ticked.
+    #[must_use]
+    pub fn follows_strength(&self) -> bool {
+        self.filtered && self.follow_strength
     }
 
     /// The chosen frames, 0-based (`getFrom() - 1`, `getTo() - 1`).
@@ -88,8 +113,9 @@ impl FromTo {
         (z(self.from), z(self.to))
     }
 
-    /// Draws the form below the title row; returns the button pressed.
-    pub fn ui(&mut self, ui: &mut Ui) -> Option<FromToAnswer> {
+    /// Draws the form below the title row; returns the button pressed. `strength_percent` is
+    /// the present value of Display Options' "Strength", shown in the filter row.
+    pub fn ui(&mut self, ui: &mut Ui, strength_percent: u32) -> Option<FromToAnswer> {
         ui.set_min_width(420.0);
         // frameFromTo.
         form::styled_frame(ui, |ui| {
@@ -131,6 +157,13 @@ impl FromTo {
                     }
                     if form::radio(ui, true, self.filtered, "filtered") {
                         self.filtered = true;
+                    }
+                    if self.filtered {
+                        ui.checkbox(
+                            &mut self.follow_strength,
+                            follow_strength_label(strength_percent),
+                        )
+                        .on_hover_text(FOLLOW_STRENGTH_TIP);
                     }
                 });
             });

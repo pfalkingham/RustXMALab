@@ -927,7 +927,7 @@ mod tests {
     /// --message-format=json-render-diagnostics` in this workspace (cargo 1.100), with the
     /// workspace path replaced by `/w`. The workspace has no build script, so the
     /// `build-script-executed` line is a real one (from `serde_core`) given xma-cli's package id.
-    const FIXTURE: &str = include_str!("tests_runner_fixture.jsonl");
+    const FIXTURE: &str = "src/tests_runner_fixture.jsonl";
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
@@ -935,7 +935,10 @@ mod tests {
 
     #[test]
     fn build_messages_give_the_test_programs() {
-        let plan = parse_build_messages(FIXTURE);
+        let Some(messages) = crate::test_file(FIXTURE) else {
+            return;
+        };
+        let plan = parse_build_messages(&messages);
         let keys: Vec<String> = plan.programs.iter().map(TestProgram::key).collect();
         assert_eq!(
             keys,
@@ -999,7 +1002,10 @@ mod tests {
 
     #[test]
     fn environment_matches_cargo_test() {
-        let plan = parse_build_messages(FIXTURE);
+        let Some(messages) = crate::test_file(FIXTURE) else {
+            return;
+        };
+        let plan = parse_build_messages(&messages);
         let cli = &plan.programs[3];
         let info = PackageInfo {
             name: "xma-cli".into(),

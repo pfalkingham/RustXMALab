@@ -22,7 +22,7 @@ pub mod zip;
 
 pub use project_read::{
     Attachment, FileVersion, LoadedProject, ReadError, ReadErrorKind, ReadOptions, TrialSource,
-    VideoInfo, read_project, read_project_bytes, read_project_with,
+    VideoInfo, about_trial, read_project, read_project_bytes, read_project_with,
 };
 pub use project_write::{
     BorrowedEntries, ExtraFiles, Extras, ProjectEntries, WriteError, WriteOptions, project_entries,

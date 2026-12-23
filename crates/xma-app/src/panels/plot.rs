@@ -2489,7 +2489,7 @@ impl Panel for PlotPanel {
         let speed = trial.recording_speed;
         let active = view.active_frame;
         // Shortcuts::eventFilter: Shift down or up, wherever the focus is.
-        let shift = ui.input(|i| i.modifiers.shift);
+        let shift = crate::shell::floating::shift_held(ui.ctx());
         self.selection.update_shift(shift, active as i64);
         self.editable = !cx.state.disable_draw;
 

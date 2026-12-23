@@ -38,11 +38,13 @@ project given with --project is not changed unless it is also the output.
 Options:
   -o, --out <file>        The project file to write
       --project <file>    Add the trial to this project
-      --trial <n>         Replace this trial's files (from 1), or its metadata
+      --trial <n>         Replace this trial's files (from 1), or its metadata; needs
+                          --project
       --name <text>       The trial's name [default: the Portal TrialName]
       --workspace <dir>   The custom workspace (Settings > General)
-      --metadata-only     Only set the metadata (\"Add metadata from XMAPortal file\")
-      --delete            Delete the Portal file after a successful import
+      --metadata-only     Only set the metadata (\"Add metadata from XMAPortal file\"); not
+                          with --name, --workspace or --delete
+      --delete            Delete the Portal file after a successful import of its videos
       --xmalab3-compat    Reproduce XMALab 3 (parity ledger F59, F60) [default: off]
   -h, --help              Print help
 
@@ -71,10 +73,11 @@ fn failed(e: impl std::fmt::Display) -> CliError {
 /// written to stderr (ledger A210), also when the save fails.
 fn save(doc: &mut Document, out: &Path, io: &mut Io<'_>) -> Result<(), CliError> {
     crate::with_console_lines(doc, io, |doc, io| {
-        doc.save_as(out, &SaveOptions::default())
+        let report = doc
+            .save_as(out, &SaveOptions::default())
             .map_err(|e| CliError::failed(format!("{}: {e}", out.display())))?;
         io.line(format_args!("written {}", out.display()));
-        Ok(())
+        crate::saved_whole(&report, doc.compat(), io)
     })
 }
 
@@ -112,6 +115,30 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
             "{}: no such file",
             portal.display()
         )));
+    }
+
+    // Options that the import would ignore; the download is deleted only once its videos are
+    // taken out of it.
+    if p.has("metadata-only") {
+        for (option, why) in [
+            (
+                "delete",
+                "its videos are not taken out of the Portal file, which would be lost",
+            ),
+            ("name", "a trial's name is not changed"),
+            ("workspace", "nothing is extracted"),
+        ] {
+            if p.has(option) {
+                return Err(CliError::usage(format!(
+                    "--{option} cannot be combined with --metadata-only: {why}"
+                )));
+            }
+        }
+    }
+    if trial.is_some() && project_path.is_none() {
+        return Err(CliError::usage(
+            "--trial needs --project: it names a trial of that project",
+        ));
     }
 
     if p.has("metadata-only") {

@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub mod avi;
 pub mod avi_writer;
@@ -260,6 +260,21 @@ pub enum VideoError {
     Ffmpeg(String),
 }
 
+impl VideoError {
+    /// Reading again can succeed: an input/output error, as when a disk or a network share
+    /// went away for a moment. What a file holds (damage, an unknown format) stays as it is.
+    pub fn may_recover(&self) -> bool {
+        matches!(self, VideoError::Io { .. })
+    }
+
+    /// The file is not there but its folder is: it is missing, and the disk is not.
+    pub fn file_missing(&self) -> bool {
+        matches!(self, VideoError::Io { path, source }
+            if source.kind() == std::io::ErrorKind::NotFound
+                && path.parent().is_some_and(Path::is_dir))
+    }
+}
+
 impl fmt::Display for VideoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -296,6 +311,24 @@ impl std::error::Error for VideoError {
             _ => None,
         }
     }
+}
+
+/// The folder of the files that only tests read. A checkout of the program alone does not
+/// hold it: then `None`, with a printed line, unless `XMA_REQUIRE_ORACLE` is 1, as for the
+/// reference data.
+#[cfg(test)]
+fn test_data() -> Option<std::path::PathBuf> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    if dir.is_dir() {
+        return Some(dir);
+    }
+    assert!(
+        !xma_oracle::oracle_required(),
+        "{} is not present and XMA_REQUIRE_ORACLE=1",
+        dir.display()
+    );
+    eprintln!("{} is not present; skipping", dir.display());
+    None
 }
 
 #[cfg(test)]

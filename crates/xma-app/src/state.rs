@@ -286,6 +286,10 @@ pub struct AppState {
     /// ledger A228): "Follow the whole body's movement" (ledger U179), as above; true while
     /// the multi-camera box is unticked.
     pub multi_consensus_shift: bool,
+    /// Whether they follow a marker through a shape joined with another marker's
+    /// (`MultiTrackParams::joined_shapes`, ledger A235): "Follow markers through joined
+    /// shapes" (ledger U192), as above; true while the multi-camera box is unticked.
+    pub multi_joined_shapes: bool,
     /// View > DetectionSettings is open (`DetectionSettings::isVisible`).
     pub detection_settings_open: bool,
 }
@@ -321,6 +325,7 @@ impl Default for AppState {
             multi_distance_placement: true,
             multi_keep_dot_rule: true,
             multi_consensus_shift: true,
+            multi_joined_shapes: true,
             detection_settings_open: false,
         }
     }

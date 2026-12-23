@@ -23,7 +23,7 @@ use crate::dialogs::rigid_body::RigidBodyDialog;
 use crate::dialogs::trial_import_delete::{TrialImportDeleteDialog, TrialListUse};
 use crate::editing::EditRequest;
 use crate::jobs::JobId;
-use crate::session::{MissingVideo, check_trial_image_paths};
+use crate::session::{MissingVideo, TrialKey, check_trial_image_paths};
 use crate::state::{TrialView, Workspace};
 
 /// File > Import > 2D Points between the file dialog and the import: the Progress panel
@@ -130,8 +130,12 @@ impl XmaApp {
         };
         self.settings.set_last_used_directory_from_file(&path);
         self.settings_dirty = true;
-        // ProjectFileIO::readTrials: the trial names of the file.
-        let loaded = match xma_engine::read_project(&path, &OpenOptions::default()) {
+        // ProjectFileIO::readTrials: the trial names of the file; no video is looked for.
+        let options = OpenOptions {
+            disable_image_search: true,
+            ..OpenOptions::default()
+        };
+        let loaded = match xma_engine::read_project(&path, &options) {
             Ok(l) => l,
             Err(e) => {
                 let msg = format!("Could not open {}: {e}", path.display());
@@ -172,9 +176,10 @@ impl XmaApp {
         trials: Vec<String>,
         replace_default: bool,
     ) {
-        if self.session.doc.is_none() || trials.is_empty() {
+        let Some(doc) = self.session.doc.as_mut().filter(|_| !trials.is_empty()) else {
             return;
-        }
+        };
+        doc.session_mut().disable_image_search = self.settings.disable_image_search;
         self.apply_request(EditRequest::Apply(Edit::ImportTrials {
             path: path.to_path_buf(),
             trials,
@@ -218,10 +223,11 @@ impl XmaApp {
     }
 
     /// When the document's trials are no longer the ones the interface knows (an import, a
-    /// deletion, their undo or redo), the per-trial state follows each trial by name: its
-    /// view state (frame, active marker or body), where its videos are (kept by name for
-    /// trials removed, so that undo finds them again), the queued requests for missing
-    /// videos, and the active trial. Trials new to the session get their image paths checked
+    /// deletion, their undo or redo), the per-trial state follows each trial by name (one
+    /// renamed for the Default trial, by its files): its
+    /// view state (frame, active marker or body), where its videos are (kept by
+    /// [`TrialKey`] for trials removed, so that undo finds them again), the queued requests
+    /// for missing videos, and the active trial. Trials new to the session get their image paths checked
     /// (`MainWindow::checkTrialImagePaths`, as after an import).
     pub(super) fn follow_trial_list(&mut self) -> Option<TrialMove> {
         let doc = self.session.doc.as_ref()?;
@@ -236,16 +242,37 @@ impl XmaApp {
             return None;
         }
         // Old index -> new index, matching names in order (a name used twice matches in
-        // turn).
+        // turn), the Default trial with the Default trial only.
         let mut used = vec![false; new.len()];
-        let map: Vec<Option<usize>> = old
+        let was_default = &self.facts.trial_is_default;
+        let mut map: Vec<Option<usize>> = old
             .iter()
-            .map(|n| {
-                let i = (0..new.len()).find(|&i| !used[i] && &new[i] == n)?;
+            .enumerate()
+            .map(|(o, n)| {
+                let default = was_default.get(o).copied().unwrap_or(false);
+                let i = (0..new.len()).find(|&i| {
+                    !used[i] && &new[i] == n && doc.project().trials[i].is_default == default
+                })?;
                 used[i] = true;
                 Some(i)
             })
             .collect();
+        // A trial that was given another name (one called "Default", when the Default trial
+        // came): the same files from the same project.
+        let keys = TrialKey::of(doc);
+        let mut old_keys = self.session.trial_keys.clone();
+        for (m, k) in map.iter_mut().zip(&mut old_keys) {
+            if m.is_none()
+                && !k.files.is_empty()
+                && let Some(i) = (0..new.len()).find(|&i| {
+                    !used[i] && keys[i].files == k.files && keys[i].imported_from == k.imported_from
+                })
+            {
+                used[i] = true;
+                *m = Some(i);
+                k.name.clone_from(&keys[i].name);
+            }
+        }
         let mut from: Vec<Option<usize>> = vec![None; new.len()];
         for (o, m) in map.iter().enumerate() {
             if let Some(n) = m {
@@ -273,19 +300,19 @@ impl XmaApp {
         self.state.trials = views;
         self.seen_trials = seen;
 
-        // Videos: by name.
+        // Videos: by what tells the trials apart.
         for ((t, c), loc) in std::mem::take(&mut self.session.videos) {
-            if let Some(n) = old.get(t) {
-                self.session.video_stash.insert((n.clone(), c), loc);
+            if let Some(k) = old_keys.get(t) {
+                self.session.video_stash.insert((k.clone(), c), loc);
             }
         }
         let mut videos = BTreeMap::new();
         let mut unknown = Vec::new();
-        for (i, n) in new.iter().enumerate() {
+        for (i, k) in keys.iter().enumerate() {
             let n_cams = trials[i].videos.len();
             let mut found = false;
             for c in 0..n_cams {
-                if let Some(loc) = self.session.video_stash.remove(&(n.clone(), c)) {
+                if let Some(loc) = self.session.video_stash.remove(&(k.clone(), c)) {
                     videos.insert((i, c), loc);
                     found = true;
                 }

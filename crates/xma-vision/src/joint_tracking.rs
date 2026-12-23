@@ -215,7 +215,8 @@ pub struct MultiTrackParams {
     /// Claims: a camera in which a marker is being found again may not take a dot within this
     /// distance (pixels) of another marker's prediction in that camera (a marker followed
     /// there, accepted or not), unless the dot is clearly its own: its own prediction is
-    /// within `claim_ratio` times the other's distance of it ([`Refusal::Claimed`]). Not a
+    /// within `claim_ratio` times the other's distance of it ([`Refusal::Claimed`]). Another
+    /// marker's point set by hand claims nothing beyond its own dot. Not a
     /// finite positive number: no claims. Default 6.
     pub claim_radius: f64,
     /// See `claim_radius`. Default 0.5.
@@ -382,6 +383,30 @@ pub struct MultiTrackParams {
     /// marker is predicted on its own. Default true (new 11 December 2026; parity ledger
     /// A228).
     pub consensus_shift: bool,
+    /// A marker whose detection has joined it with something else is placed by its picture
+    /// (the engine's module documentation, step 3, "Joined shapes"): where the detected shape
+    /// is at least `join_ratio` times the marker's mean size, covers the correlation peak and
+    /// reaches another marker of the run (and was not fitted apart, `split_touching`), its
+    /// centre is not offered; the correlation peak itself is, refined to a part of a pixel,
+    /// and becomes a point only when a point of the marker in another camera agrees with it within
+    /// `max_reprojection_error` ([`choose_joint_on_shapes`]). Such a point is less exact than
+    /// a detected one, and where the other camera's lines through the joined markers nearly
+    /// coincide it cannot tell them apart. The other point may be one on a joined shape too.
+    /// False: the joined shape's centre is the candidate, or nothing. Default true (new 22 December 2026; parity
+    /// ledger A235).
+    pub joined_shapes: bool,
+    /// `joined_shapes`: a detected shape at least this many times the marker's mean size is a
+    /// joined one. Not a finite positive number: no shape is.
+    pub join_ratio: f64,
+    /// `joined_shapes`: the least correlation of the marker's template at a peak offered on a
+    /// joined shape (not a number: none is offered). High, because a template that no longer
+    /// fits finds a middling correlation beside the shape too, where another camera may not
+    /// see that it is wrong.
+    pub joined_min_correlation: f64,
+    /// `joined_shapes`: where the kept template's correlation at an accepted point on a
+    /// joined shape is below this, the template is cut anew there. 0 (or not a number): the
+    /// last clean template is kept for as long as the shapes stay joined.
+    pub joined_refresh: f64,
 }
 
 impl Default for MultiTrackParams {
@@ -453,6 +478,10 @@ impl Default for MultiTrackParams {
             stat_links: true,
             distance_placement: true,
             consensus_shift: true,
+            joined_shapes: true,
+            join_ratio: 1.6,
+            joined_min_correlation: 0.85,
+            joined_refresh: 0.0,
         }
     }
 }
@@ -700,6 +729,48 @@ pub fn local_maxima(
     out.sort_by(|a, b| b.2.total_cmp(&a.2).then((a.1, a.0).cmp(&(b.1, b.0))));
     out.truncate(max_count);
     out
+}
+
+/// The peak of a surface near its pixel `(column, row)`, to a part of a pixel: per axis the
+/// vertex of the parabola through the pixel and its two neighbours, at most half a pixel from
+/// it (no shift on an axis where a neighbour is missing or not finite, or the three values
+/// are not a peak). `None` when the pixel is outside the surface, or one of its four
+/// neighbours is higher (it is no peak). New in this program.
+#[must_use]
+pub fn subpixel_peak(surface: &ImageF32, column: usize, row: usize) -> Option<(f64, f64)> {
+    let (w, h) = (surface.width(), surface.height());
+    if column >= w || row >= h {
+        return None;
+    }
+    let v = f64::from(surface.at(column, row));
+    if !v.is_finite() {
+        return None;
+    }
+    let axis = |before: Option<f32>, after: Option<f32>| -> Option<f64> {
+        if before.is_some_and(|u| f64::from(u) > v) || after.is_some_and(|u| f64::from(u) > v) {
+            return None;
+        }
+        let (Some(a), Some(b)) = (before, after) else {
+            return Some(0.0);
+        };
+        let (a, b) = (f64::from(a), f64::from(b));
+        let bend = a - 2.0 * v + b;
+        let d = 0.5 * (a - b) / bend;
+        Some(if bend < 0.0 && d.is_finite() {
+            d.clamp(-0.5, 0.5)
+        } else {
+            0.0
+        })
+    };
+    let dx = axis(
+        column.checked_sub(1).map(|i| surface.at(i, row)),
+        (column + 1 < w).then(|| surface.at(column + 1, row)),
+    )?;
+    let dy = axis(
+        row.checked_sub(1).map(|j| surface.at(column, j)),
+        (row + 1 < h).then(|| surface.at(column, row + 1)),
+    )?;
+    Some((column as f64 + dx, row as f64 + dy))
 }
 
 /// How much darker (for `dark`, else lighter) a dot of radius `radius` at `centre` is than
@@ -1209,7 +1280,8 @@ pub struct CameraOptions {
     /// The gate radius round the prediction (pixels).
     pub gate: f64,
     /// A point that must be used as it is (a point set by hand); `candidates` is then
-    /// ignored.
+    /// ignored. It says which dot is this marker's: no other marker gets that dot, except as
+    /// it could share a tracked marker's ([`choose_joint_linked`], 5.).
     pub fixed: Option<Point2>,
     /// The marker is being found again in this camera after it was lost: a combination using
     /// it must keep `reacquire_links` rigid links ([`choose_joint_linked`]).
@@ -1227,6 +1299,15 @@ pub struct CameraOptions {
     /// triangulates. Not finite, not positive or not below `gate` (the default, 0): no dot is
     /// far, and the cost is measured against `gate`.
     pub near_gate: f64,
+}
+
+impl CameraOptions {
+    /// Where the marker is held to be in this camera when another marker's dot is judged: its
+    /// point set by hand, else its prediction.
+    #[must_use]
+    pub fn place(&self) -> Option<Point2> {
+        self.fixed.filter(|q| finite2(*q)).or(self.prediction)
+    }
 }
 
 /// One marker's input to [`choose_joint`]: one entry per camera (missing entries count as
@@ -1274,6 +1355,9 @@ pub enum Refusal {
     /// The marker overlaps another in this camera, and which of their dots is which cannot
     /// be told (`MultiTrackParams::overlap_decision`).
     Overlap,
+    /// The marker would be placed by its picture on a shape joined with something else, and no
+    /// point of it accepted in another camera confirms it ([`choose_joint_on_shapes`]).
+    Unconfirmed,
 }
 
 /// Two markers (indices into the markers given to [`choose_joint_overlapping`]) that
@@ -1430,6 +1514,7 @@ fn feasible_combos(
     cams: &[JointCamera<'_>],
     m: &MarkerOptions,
     ids: &[(Option<usize>, Vec<usize>)],
+    on_shape: &dyn Fn(usize, usize) -> bool,
     method: TriangulationMethod,
     p: &MultiTrackParams,
 ) -> Vec<Combo> {
@@ -1445,7 +1530,7 @@ fn feasible_combos(
     let empty = CameraOptions::default();
     loop {
         let picks: Vec<Pick> = (0..n_cam).map(|c| lists[c][index[c]]).collect();
-        if let Some(combo) = evaluate(cams, m, ids, &picks, &offered, &empty, method, p) {
+        if let Some(combo) = evaluate(cams, m, ids, &picks, &offered, &empty, on_shape, method, p) {
             out.push(combo);
         }
         // Next index (odometer).
@@ -1465,6 +1550,76 @@ fn feasible_combos(
     }
 }
 
+/// The largest reprojection error marker `m`'s points may have (pixels).
+fn error_limit(m: &MarkerOptions, p: &MultiTrackParams) -> f64 {
+    m.reprojection_limit
+        .filter(|l| l.is_finite() && *l > 0.0)
+        .unwrap_or(p.max_reprojection_error)
+}
+
+/// The 3D point of `points` (camera, raw pixel position) and its largest reprojection error:
+/// `None` when a point cannot be undistorted, they do not triangulate, or the 3D point is
+/// behind a camera or further than `limit` pixels from one of them.
+fn agreed_point(
+    cams: &[JointCamera<'_>],
+    points: &[(usize, Point2)],
+    limit: f64,
+    method: TriangulationMethod,
+) -> Option<(Point3, f64)> {
+    let mut observations = Vec::with_capacity(points.len());
+    for &(c, pt) in points {
+        let und = cams[c].model.try_undistort_point(pt, true, true, true)?;
+        if !finite2(und) {
+            return None;
+        }
+        observations.push(Observation {
+            projection: cams[c].projection,
+            point: und,
+        });
+    }
+    let x = triangulate(method, &observations)?;
+    if !(x.x.is_finite() && x.y.is_finite() && x.z.is_finite()) {
+        return None;
+    }
+    let mut err_max: f64 = 0.0;
+    for &(c, pt) in points {
+        // In front of the camera.
+        let pm = &cams[c].projection;
+        let w = pm[(2, 0)] * x.x + pm[(2, 1)] * x.y + pm[(2, 2)] * x.z + pm[(2, 3)];
+        if w.is_nan() || w <= 0.0 {
+            return None;
+        }
+        let q = cams[c].model.project_point(cams[c].pose, x);
+        let e = (q - pt).norm();
+        if e.is_nan() || limit.is_nan() || e > limit {
+            return None;
+        }
+        err_max = err_max.max(e);
+    }
+    Some((x, err_max))
+}
+
+/// A marker's 3D point from its points set by hand, when it has two or more and they agree
+/// as a tracked marker's must ([`agreed_point`]).
+fn hand_set_point(
+    cams: &[JointCamera<'_>],
+    m: &MarkerOptions,
+    method: TriangulationMethod,
+    p: &MultiTrackParams,
+) -> Option<Point3> {
+    let points: Vec<(usize, Point2)> = m
+        .cameras
+        .iter()
+        .take(cams.len())
+        .enumerate()
+        .filter_map(|(c, o)| Some((c, o.fixed.filter(|q| finite2(*q))?)))
+        .collect();
+    if points.len() < 2 {
+        return None;
+    }
+    agreed_point(cams, &points, error_limit(m, p), method).map(|x| x.0)
+}
+
 /// The cost of one combination, `None` when it is not feasible.
 #[allow(clippy::too_many_arguments)]
 fn evaluate(
@@ -1474,6 +1629,7 @@ fn evaluate(
     picks: &[Pick],
     offered: &[bool],
     empty: &CameraOptions,
+    on_shape: &dyn Fn(usize, usize) -> bool,
     method: TriangulationMethod,
     p: &MultiTrackParams,
 ) -> Option<Combo> {
@@ -1537,6 +1693,14 @@ fn evaluate(
         }
     };
     let mut pred_abs = 0.0;
+    // A candidate on a joined shape ([`choose_joint_on_shapes`]) is never a marker's only one.
+    let joined = picks
+        .iter()
+        .enumerate()
+        .any(|(c, k)| matches!(k, Pick::Candidate(i) if on_shape(c, *i)));
+    if joined && used.len() == 1 {
+        return None;
+    }
     if used.len() == 1 {
         let (c, pt, corr) = used[0];
         // A single camera needs a prediction and a tight gate, and no other dot near.
@@ -1571,7 +1735,6 @@ fn evaluate(
             point3d: None,
         });
     }
-    let mut observations = Vec::with_capacity(used.len());
     for &(c, pt, corr) in &used {
         let (t, ta, f) = gate_ok(c, pt)?;
         far |= f;
@@ -1581,37 +1744,14 @@ fn evaluate(
             n_pred += 1;
         }
         match_term += 1.0 - corr;
-        let und = cams[c].model.try_undistort_point(pt, true, true, true)?;
-        if !finite2(und) {
-            return None;
-        }
-        observations.push(Observation {
-            projection: cams[c].projection,
-            point: und,
-        });
     }
-    let limit = m
-        .reprojection_limit
-        .filter(|l| l.is_finite() && *l > 0.0)
-        .unwrap_or(p.max_reprojection_error);
-    let x = triangulate(method, &observations)?;
-    if !(x.x.is_finite() && x.y.is_finite() && x.z.is_finite()) {
+    let points: Vec<(usize, Point2)> = used.iter().map(|u| (u.0, u.1)).collect();
+    let limit = error_limit(m, p);
+    let (x, err_max) = agreed_point(cams, &points, limit, method)?;
+    // (Written so: a base limit that is not a number confirms nothing.)
+    let within_base = err_max <= p.max_reprojection_error;
+    if joined && !within_base {
         return None;
-    }
-    let mut err_max: f64 = 0.0;
-    for &(c, pt, _) in &used {
-        // In front of the camera.
-        let pm = &cams[c].projection;
-        let w = pm[(2, 0)] * x.x + pm[(2, 1)] * x.y + pm[(2, 2)] * x.z + pm[(2, 3)];
-        if w.is_nan() || w <= 0.0 {
-            return None;
-        }
-        let q = cams[c].model.project_point(cams[c].pose, x);
-        let e = (q - pt).norm();
-        if e.is_nan() || limit.is_nan() || e > limit {
-            return None;
-        }
-        err_max = err_max.max(e);
     }
     let r = err_max / limit.max(1e-9);
     let n_used = used.len() as f64;
@@ -1761,6 +1901,24 @@ pub struct RigidLink {
 ///    otherwise gets nothing. The result does not depend on the order the overlaps are
 ///    given in.
 ///
+/// 5. **Points set by hand** ([`CameraOptions::fixed`]) are never moved, and count for the
+///    other markers.
+///    - Their dots (within `same_dot`) are given to their markers before any marker is
+///      served: another marker is refused such a dot ([`Refusal::TakenByAnother`]) unless it
+///      may share it by the rules of 3. and 4., as with a dot given to a tracked marker; and
+///      such a dot is no rival in the ambiguity test. A single-camera combination is refused
+///      within `single_ambiguity` of a point set by hand as of a prediction. Claims
+///      (`claim_radius`) are not made round such a point: they allow for a prediction's
+///      error, and a dot beside the one set by hand can be the other marker's own.
+///    - A marker with points set by hand in two cameras or more whose 3D point passes the
+///      reprojection test of 1. counts among the partners of a marker being found again,
+///      whatever the order of serving. Such a partner can sit on a wrong dot: where a tracked
+///      partner's broken link refuses the combination, broken links to partners set by hand
+///      refuse it only when the partners kept (of both sorts) are fewer than
+///      `rigid_majority` times as many. A marker that is followed is not judged by its links
+///      to them: known before anything is served, one on a wrong dot would refuse every
+///      marker linked to it. Points that fail the test count neither for nor against.
+///
 /// `cameras` are the cameras in project order (a marker's `cameras[c]` is camera `c`);
 /// cameras without a calibration are given with nothing to offer. Links naming a marker out
 /// of range, or with a distance or tolerance that is not finite, are ignored. Links are
@@ -1781,7 +1939,7 @@ pub fn choose_joint_linked(
     method: TriangulationMethod,
     params: &MultiTrackParams,
 ) -> Vec<MarkerChoice> {
-    choose(cameras, markers, links, None, method, params)
+    choose(cameras, markers, links, None, &[], method, params)
 }
 
 /// [`choose_joint_linked`] with the markers that overlap in a camera (the engine's overlap
@@ -1804,7 +1962,37 @@ pub fn choose_joint_overlapping(
     method: TriangulationMethod,
     params: &MultiTrackParams,
 ) -> Vec<MarkerChoice> {
-    choose(cameras, markers, links, Some(overlaps), method, params)
+    choose(cameras, markers, links, Some(overlaps), &[], method, params)
+}
+
+/// [`choose_joint_overlapping`] where some candidates stand on a shape the detection joined
+/// with something else (`MultiTrackParams::joined_shapes`): `on_shapes` lists them as (marker,
+/// camera, candidate). Such a candidate says less than a detected dot, so another camera must
+/// confirm it: a combination that uses one needs a point in at least one more camera, and its
+/// largest reprojection error must be at most `max_reprojection_error`, whatever the marker's
+/// own limit ([`MarkerOptions::reprojection_limit`]). After the choice, one whose marker kept
+/// no other camera's point that agrees with it so is taken back
+/// ([`Refusal::Unconfirmed`]). Entries that name no candidate do nothing; with none the result
+/// is [`choose_joint_overlapping`]'s. New in this program.
+#[must_use]
+pub fn choose_joint_on_shapes(
+    cameras: &[JointCamera<'_>],
+    markers: &[MarkerOptions],
+    links: &[RigidLink],
+    overlaps: &[Overlap],
+    on_shapes: &[(usize, usize, usize)],
+    method: TriangulationMethod,
+    params: &MultiTrackParams,
+) -> Vec<MarkerChoice> {
+    choose(
+        cameras,
+        markers,
+        links,
+        Some(overlaps),
+        on_shapes,
+        method,
+        params,
+    )
 }
 
 fn choose(
@@ -1812,6 +2000,7 @@ fn choose(
     markers: &[MarkerOptions],
     links: &[RigidLink],
     overlaps: Option<&[Overlap]>,
+    on_shapes: &[(usize, usize, usize)],
     method: TriangulationMethod,
     params: &MultiTrackParams,
 ) -> Vec<MarkerChoice> {
@@ -1863,11 +2052,21 @@ fn choose(
         partners[key.1].push((key.0, constraints));
     }
     let mut accepted3d: Vec<Option<Point3>> = vec![None; markers.len()];
+    let by_hand: Vec<Option<Point3>> = markers
+        .iter()
+        .map(|m| hand_set_point(cameras, m, method, params))
+        .collect();
     let (ids, n_dots) = dot_ids(markers, n_cam, params.same_dot);
+    let on_shapes: std::collections::HashSet<(usize, usize, usize)> =
+        on_shapes.iter().copied().collect();
     let combos: Vec<Vec<Combo>> = markers
         .iter()
         .zip(&ids)
-        .map(|(m, id)| feasible_combos(cameras, m, id, method, params))
+        .enumerate()
+        .map(|(k, (m, id))| {
+            let on_shape = |c: usize, i: usize| on_shapes.contains(&(k, c, i));
+            feasible_combos(cameras, m, id, &on_shape, method, params)
+        })
         .collect();
     let mut order: Vec<usize> = (0..markers.len())
         .filter(|&k| !combos[k].is_empty())
@@ -1880,6 +2079,14 @@ fn choose(
     });
     // Per camera and dot, the first marker it was given to.
     let mut taken: Vec<Vec<Option<usize>>> = n_dots.iter().map(|&n| vec![None; n]).collect();
+    // The dot of a point set by hand is its marker's before any marker is served.
+    for (k, cameras) in ids.iter().enumerate() {
+        for (c, (fixed, _)) in cameras.iter().enumerate() {
+            if let Some(t) = fixed.and_then(|d| taken[c].get_mut(d)) {
+                t.get_or_insert(k);
+            }
+        }
+    }
     let dist_to = |k: usize, c: usize, combo: &Combo| -> f64 {
         markers[k]
             .cameras
@@ -1916,6 +2123,7 @@ fn choose(
         partners: &partners,
         params,
         n_cam,
+        by_hand: &by_hand,
     };
     for &k in &order {
         served[k] = true;
@@ -2071,6 +2279,30 @@ fn choose(
             decide_overlaps(list, &ids, &combos, &ctx, &accepted3d, &mut out);
         }
     }
+    // The confirmation of the candidates on joined shapes, on what the markers were left with.
+    for (k, (choice, m)) in out.iter_mut().zip(markers).enumerate() {
+        let joined: Vec<usize> = (0..n_cam)
+            .filter(|&c| match choice.picks[c] {
+                Pick::Candidate(i) => on_shapes.contains(&(k, c, i)),
+                _ => false,
+            })
+            .collect();
+        if joined.is_empty() {
+            continue;
+        }
+        let points: Vec<(usize, Point2)> = (0..n_cam)
+            .filter_map(|c| Some((c, pick_point(m.cameras.get(c)?, choice.picks[c])?.0)))
+            .collect();
+        let confirmed = points.len() >= 2
+            && agreed_point(cameras, &points, params.max_reprojection_error, method).is_some();
+        if !confirmed {
+            for c in joined {
+                choice.picks[c] = Pick::None;
+                choice.refusals[c] = Some(Refusal::Unconfirmed);
+            }
+            choice.point3d = None;
+        }
+    }
     out
 }
 
@@ -2129,12 +2361,6 @@ fn decide_overlaps(
             _ => None,
         }
     };
-    let required = |x: usize| p.reacquire_links.min(ctx.partners[x].len()).max(1);
-    let majority = if p.rigid_majority.is_nan() {
-        1.0
-    } else {
-        p.rigid_majority.max(1.0)
-    };
     // Marker `x`'s cost with dot `d` in camera `c`: its cheapest combination with that dot
     // there and, in every other camera, what the choice gave it (with `strict`, exactly
     // that: nothing where it was given nothing; otherwise anything there), plus one per
@@ -2164,11 +2390,13 @@ fn decide_overlaps(
                 };
                 if reacquiring
                     && p.reacquire_links > 0
-                    && (k.point3d.is_none() || kept < required(x) || broken > 0)
+                    && !k
+                        .point3d
+                        .is_some_and(|y| ctx.identified(x, y, accepted, skip))
                 {
                     return None;
                 }
-                if broken > 0 && (kept as f64) < majority * broken as f64 {
+                if broken > 0 && (kept as f64) < majority(p) * broken as f64 {
                     return None;
                 }
                 let v = k.cost + broken as f64;
@@ -2286,10 +2514,12 @@ fn decide_overlaps(
     }
     // A dot given by a pair's decision to a marker while another marker holds it (that did
     // not hold it with this one before) goes to neither of the markers given it.
+    // (A point set by hand always holds its dot.)
     let held = |x: usize, c: usize, picks: &Vec<Pick>| -> Option<usize> {
+        let (fixed, candidates) = ids[x].get(c)?;
         match picks[c] {
-            Pick::Candidate(i) => ids[x].get(c).and_then(|v| v.1.get(i)).copied(),
-            _ => None,
+            Pick::Candidate(i) => candidates.get(i).copied(),
+            _ => *fixed,
         }
     };
     let mut clear: Vec<(usize, usize)> = Vec::new();
@@ -2350,6 +2580,15 @@ fn settle(combos: &[Combo], choice: &mut MarkerChoice, single_checked: bool) {
     choice.cost = None;
 }
 
+/// `rigid_majority` as it is used: at least 1.
+fn majority(p: &MultiTrackParams) -> f64 {
+    if p.rigid_majority.is_nan() {
+        1.0
+    } else {
+        p.rigid_majority.max(1.0)
+    }
+}
+
 /// A marker's rigid partner and every link given for the pair, as `(distance, tolerance)`.
 type Partner = (usize, Vec<(f64, f64)>);
 
@@ -2360,6 +2599,8 @@ struct Filters<'a> {
     partners: &'a [Vec<Partner>],
     params: &'a MultiTrackParams,
     n_cam: usize,
+    /// The 3D points of the markers set by hand in two cameras or more.
+    by_hand: &'a [Option<Point3>],
 }
 
 impl Filters<'_> {
@@ -2394,6 +2635,37 @@ impl Filters<'_> {
             })
     }
 
+    /// Whether the links of marker `k`, being found again at `x`, say who it is (leaving out
+    /// the partners `skip`): it keeps `reacquire_links` partners (no more than it has, at
+    /// least one) and breaks none of the markers accepted. The partners set by hand count as
+    /// well; one of them can have been put on a wrong dot, which must not refuse a right
+    /// marker, so of them it may break some when it keeps `rigid_majority` times as many.
+    fn identified(
+        &self,
+        k: usize,
+        x: Point3,
+        accepted: &[Option<Point3>],
+        skip: (usize, usize),
+    ) -> bool {
+        // (`partners` holds one entry per partner, whatever the links given for it.)
+        let required = self
+            .params
+            .reacquire_links
+            .min(self.partners[k].len())
+            .max(1);
+        let known: Vec<Option<Point3>> = self
+            .by_hand
+            .iter()
+            .zip(accepted)
+            .map(|(h, a)| h.or(*a))
+            .collect();
+        let (kept, broken) = self.link_counts_except(k, x, &known, skip);
+        let broken_by_hand = self.link_counts_except(k, x, self.by_hand, skip).1;
+        kept >= required
+            && broken == broken_by_hand
+            && (broken == 0 || kept as f64 >= majority(self.params) * broken as f64)
+    }
+
     /// Marker `k`'s combinations that pass the filters, cheapest first, and the reason to
     /// give when none does.
     fn allowed<'c>(
@@ -2410,12 +2682,7 @@ impl Filters<'_> {
                 return true;
             };
             let (kept, broken) = self.link_counts(k, x, accepted);
-            let majority = if p.rigid_majority.is_nan() {
-                1.0
-            } else {
-                p.rigid_majority.max(1.0)
-            };
-            broken == 0 || kept as f64 >= majority * broken as f64
+            broken == 0 || kept as f64 >= majority(p) * broken as f64
         };
         // A point seen by one camera only is refused near another marker's prediction in
         // that camera: it may be that marker's dot.
@@ -2436,15 +2703,11 @@ impl Filters<'_> {
                 j != k
                     && m.cameras
                         .get(c)
-                        .and_then(|opt| opt.prediction)
+                        .and_then(CameraOptions::place)
                         .is_some_and(|pr| (pr - pt).norm() <= p.single_ambiguity)
             })
         };
-        // A marker found again must prove who it is: its 3D point keeps `reacquire_links`
-        // links to markers already accepted (no more than it has rigid partners, at least
-        // one) and breaks none.
-        // (`partners` holds one entry per partner, whatever the links given for it.)
-        let required = p.reacquire_links.min(self.partners[k].len()).max(1);
+        // A marker found again must prove who it is ([`Filters::identified`]).
         let identity_ok = |o: &Combo| -> bool {
             let reacquiring = (0..self.n_cam).any(|c| {
                 matches!(o.picks[c], Pick::Candidate(_))
@@ -2459,8 +2722,7 @@ impl Filters<'_> {
             let Some(x) = o.point3d else {
                 return false;
             };
-            let (kept, broken) = self.link_counts(k, x, accepted);
-            kept >= required && broken == 0
+            self.identified(k, x, accepted, (usize::MAX, usize::MAX))
         };
         // Claims (`claim_radius`): in a camera where this marker is being found again, a dot
         // near another marker's prediction there is that marker's, unless this marker's own
@@ -3066,7 +3328,16 @@ mod tests {
         let combos: Vec<Vec<Combo>> = ms
             .iter()
             .zip(&ids)
-            .map(|(m, id)| feasible_combos(&jc, m, id, TriangulationMethod::default(), &p))
+            .map(|(m, id)| {
+                feasible_combos(
+                    &jc,
+                    m,
+                    id,
+                    &|_, _| false,
+                    TriangulationMethod::default(),
+                    &p,
+                )
+            })
             .collect();
         let partners: Vec<Vec<Partner>> = vec![Vec::new(); 2];
         let ctx = Filters {
@@ -3074,6 +3345,7 @@ mod tests {
             partners: &partners,
             params: &p,
             n_cam: 2,
+            by_hand: &[None, None],
         };
         let given = |picks: Vec<Pick>| MarkerChoice {
             refusals: vec![None; 2],
@@ -3115,6 +3387,76 @@ mod tests {
             "{out:?}"
         );
         assert!(out.iter().all(|o| o.point3d.is_some()), "{out:?}");
+    }
+
+    /// The same exchange when the dot marker 0 would be given is held by a third marker set by
+    /// hand, with which it was not given as touching: marker 0 gets nothing in camera 0, as
+    /// when that marker is tracked. (Mutation, checked: the dot of a point set by hand not
+    /// counted as held.)
+    #[test]
+    fn an_exchange_does_not_give_a_dot_set_by_hand() {
+        let (cams, mut ms, _) = two_in_one_plane(0.0, 0.0, true);
+        let d1 = ms[0].cameras[0].candidates[0].point;
+        let d2 = ms[0].cameras[0].candidates[1].point;
+        ms[0].cameras[0].prediction = Some(d2);
+        ms[1].cameras[0].prediction = Some(d1);
+        ms.push(MarkerOptions {
+            reprojection_limit: None,
+            cameras: vec![CameraOptions {
+                fixed: Some(d2),
+                ..CameraOptions::default()
+            }],
+        });
+        let jc = joint(&cams);
+        let p = MultiTrackParams::default();
+        let (ids, _) = dot_ids(&ms, 2, p.same_dot);
+        let combos: Vec<Vec<Combo>> = ms
+            .iter()
+            .zip(&ids)
+            .map(|(m, id)| {
+                feasible_combos(
+                    &jc,
+                    m,
+                    id,
+                    &|_, _| false,
+                    TriangulationMethod::default(),
+                    &p,
+                )
+            })
+            .collect();
+        let ctx = Filters {
+            markers: &ms,
+            partners: &vec![Vec::new(); 3],
+            params: &p,
+            n_cam: 2,
+            by_hand: &[None; 3],
+        };
+        let mut out: Vec<MarkerChoice> = [
+            [Pick::Candidate(0), Pick::Candidate(0)],
+            [Pick::Candidate(1), Pick::Candidate(0)],
+            [Pick::None, Pick::None],
+        ]
+        .into_iter()
+        .map(|picks| MarkerChoice {
+            refusals: vec![None; 2],
+            picks: picks.to_vec(),
+            cost: None,
+            point3d: None,
+        })
+        .collect();
+        let over = [Overlap {
+            a: 0,
+            b: 1,
+            camera: 0,
+            touching: false,
+        }];
+        decide_overlaps(&over, &ids, &combos, &ctx, &[None; 3], &mut out);
+        assert_eq!(
+            out[0].picks,
+            vec![Pick::None, Pick::Candidate(0)],
+            "{out:?}"
+        );
+        assert_eq!(out[1].picks, vec![Pick::Candidate(0); 2], "{out:?}");
     }
 
     /// `overlap_take` off: two markers touching in camera 0 get no point there, and what is
@@ -3936,6 +4278,115 @@ mod tests {
         assert!(
             closest_point_on_ray(&cams[0].0, &cams[0].1, Point2::new(f64::NAN, 0.0), x).is_none()
         );
+    }
+
+    /// The peak of a parabola to a part of a pixel; no peak, and pixels outside, give nothing;
+    /// at the surface's edge the axis without a neighbour is not refined.
+    #[test]
+    fn peak_to_a_part_of_a_pixel() {
+        let at = |cx: f64, cy: f64| {
+            let v = (0..49)
+                .map(|i| {
+                    let (x, y) = (f64::from(i % 7), f64::from(i / 7));
+                    (0.9 - 0.02 * (x - cx).powi(2) - 0.03 * (y - cy).powi(2)) as f32
+                })
+                .collect();
+            ImageF32::from_vec(7, 7, v)
+        };
+        let s = at(3.3, 2.8);
+        let (x, y) = subpixel_peak(&s, 3, 3).expect("a peak");
+        assert!((x - 3.3).abs() < 1e-3 && (y - 2.8).abs() < 1e-3, "{x} {y}");
+        assert_eq!(subpixel_peak(&s, 4, 3), None);
+        assert_eq!(subpixel_peak(&s, 7, 3), None);
+        assert_eq!(subpixel_peak(&s, 3, usize::MAX), None);
+        let (x, _) = subpixel_peak(&at(-1.0, 3.0), 0, 3).expect("the edge");
+        assert_eq!(x, 0.0);
+        let bad = ImageF32::from_vec(3, 3, vec![f32::NAN; 9]);
+        assert_eq!(subpixel_peak(&bad, 1, 1), None);
+        let flat = ImageF32::from_vec(3, 3, vec![0.5; 9]);
+        assert_eq!(subpixel_peak(&flat, 1, 1), Some((1.0, 1.0)));
+    }
+
+    /// A candidate on a joined shape is accepted only with another camera's point and within
+    /// the base limit, whatever the marker's own; without it named so, the choice is
+    /// [`choose_joint_overlapping`]'s.
+    #[test]
+    fn a_candidate_on_a_joined_shape_needs_another_camera() {
+        let cams = two_cameras();
+        let jc = joint(&cams);
+        let x = Point3::new(0.1, 0.05, 0.0);
+        let q: Vec<Point2> = cams.iter().map(|(m, p)| m.project_point(p, x)).collect();
+        let p = MultiTrackParams::default();
+        let run =
+            |off: f64, second: bool, shapes: &[(usize, usize, usize)], p: &MultiTrackParams| {
+                // Across the epipolar line in one of the two directions at least.
+                let moved = [
+                    q[0] + nalgebra::Vector2::new(off, 0.0),
+                    q[0] + nalgebra::Vector2::new(0.0, off),
+                ];
+                moved.map(|a| {
+                    let options = MarkerOptions {
+                        cameras: vec![
+                            CameraOptions {
+                                prediction: Some(q[0]),
+                                gate: 10.0,
+                                candidates: vec![cand(a, 0.95)],
+                                ..CameraOptions::default()
+                            },
+                            CameraOptions {
+                                prediction: Some(q[1]),
+                                gate: 10.0,
+                                candidates: if second {
+                                    vec![cand(q[1], 0.95)]
+                                } else {
+                                    vec![]
+                                },
+                                ..CameraOptions::default()
+                            },
+                        ],
+                        reprojection_limit: Some(3.0),
+                    };
+                    choose_joint_on_shapes(
+                        &jc,
+                        &[options],
+                        &[],
+                        &[],
+                        shapes,
+                        TriangulationMethod::default(),
+                        p,
+                    )[0]
+                    .picks
+                    .clone()
+                })
+            };
+        let yes = vec![Pick::Candidate(0), Pick::Candidate(0)];
+        let shape = [(0, 0, 0)];
+        assert_eq!(run(0.0, true, &shape, &p)[0], yes);
+        // 4 px off across the line: about 2 px in each camera, within 3 and above 1.5.
+        let plain = run(4.0, true, &[], &p);
+        let on = run(4.0, true, &shape, &p);
+        assert!(plain.contains(&yes), "{plain:?}");
+        for (a, b) in plain.iter().zip(&on) {
+            if *a == yes && *b != yes {
+                assert_eq!(b[0], Pick::None);
+            }
+        }
+        assert!(plain != on, "{on:?}");
+        // Alone.
+        assert_eq!(run(0.0, false, &[], &p)[0][0], Pick::Candidate(0));
+        assert_eq!(run(0.0, false, &shape, &p)[0][0], Pick::None);
+        // Names of nothing, and limits that are no numbers.
+        assert_eq!(
+            run(0.0, true, &[(9, 0, 0), (0, 9, 0), (0, 0, usize::MAX)], &p)[0],
+            yes
+        );
+        for v in [f64::NAN, -1.0, 0.0] {
+            let p = MultiTrackParams {
+                max_reprojection_error: v,
+                ..p
+            };
+            assert_eq!(run(0.3, true, &shape, &p)[1][0], Pick::None, "{v}");
+        }
     }
 
     #[test]

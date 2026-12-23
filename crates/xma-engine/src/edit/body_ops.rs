@@ -37,10 +37,13 @@
 //! (A80, A81), `setOptimized` using frames whose pose computation failed (A82), and the
 //! trial import abandoning the trials after a declined Default trial (F31).
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
-use xma_io::cparse::{LineReader, qstring, qt_to_double, qt_to_int, split_commas};
+use xma_io::cparse::{
+    Cell, CsvRecord, CsvRecords, LineReader, qstring, qt_to_double, qt_to_int, split_commas,
+};
 use xma_model::{Marker, MarkerStatus, Point3, RigidBody, Trial, VirtualPoint, VirtualPointSource};
 use xma_vision::camera::rodrigues_to_matrix;
 use xma_vision::rigid::alignment_error;
@@ -329,7 +332,7 @@ pub(crate) fn recompute_bodies_fully(doc: &mut Document, trial: usize, bodies: &
     // finalize gives.
     for &b in bodies {
         if b < t.rigid_bodies.len() {
-            rigid_bodies::make_rotations_continuous(t, b);
+            rigid_bodies::make_rotations_continuous(&ctx, t, b);
         }
     }
     cycle
@@ -1027,14 +1030,26 @@ pub const REFERENCE_FILE_NOT_FITTED: &str =
     "The data in the marker could not be fitted. Please check the used correspondances.";
 
 /// Reads a references file (`<name>_x,<name>_y,<name>_z,...` then the coordinates in the
-/// same order): the names (the first of each three with "_x" removed) and the points, or
-/// `None` when the file is empty. Shared by `setReferenceFromFile` and
-/// `Trial::loadMarkersFromCSV`.
+/// same order): the fields of the two lines, and the number of the second, from 1. Shared by
+/// `setReferenceFromFile`, `Trial::loadMarkersFromCSV` and the reference files of virtual
+/// points (a header line and one point).
 ///
 /// Ported from core/RigidBody.cpp, RigidBody::setReferenceFromFile (`:2480-2511`) and
 /// core/Trial.cpp, Trial::loadMarkersFromCSV (`:787-813`): two `safeGetline` calls, each
-/// line split at commas, values read with `QString::toDouble`.
-pub(crate) fn read_reference_lines(data: &[u8]) -> (Vec<String>, Vec<String>) {
+/// line split at commas (`as_xmalab3`). In the default mode a name can be quoted (ledger F96).
+pub(crate) fn read_reference_lines(
+    data: &[u8],
+    as_xmalab3: bool,
+) -> (Vec<String>, Vec<String>, usize) {
+    if !as_xmalab3 {
+        let mut r = CsvRecords::new(data).map(|r| {
+            let fields: Vec<String> = r.fields.into_iter().map(Cow::into_owned).collect();
+            (fields, r.line)
+        });
+        let mut next = || r.next().unwrap_or((vec![String::new()], 2));
+        let ((names, _), (coords, line)) = (next(), next());
+        return (names, coords, line);
+    }
     let mut r = LineReader::new(data);
     let (names, _) = r.next_line();
     let (coords, _) = r.next_line();
@@ -1049,7 +1064,77 @@ pub(crate) fn read_reference_lines(data: &[u8]) -> (Vec<String>, Vec<String>) {
             .into_iter()
             .map(str::to_owned)
             .collect(),
+        2,
     )
+}
+
+/// A cell of an imported file as a refusal quotes it: its first 40 characters.
+pub(crate) fn quoted_cell(field: &str) -> String {
+    format!("{:?}", field.trim().chars().take(40).collect::<String>())
+}
+
+/// What a refusal adds when `text` holds a separator other than the comma between columns,
+/// or a decimal comma.
+pub(crate) fn separator_hint(text: &str) -> &'static str {
+    if text.contains([',', ';', '\t']) {
+        ". Columns must be separated by commas, and numbers written with a decimal point \
+         (12.5, not 12,5)"
+    } else {
+        ""
+    }
+}
+
+/// The first [`separator_hint`] of a line's fields, or nothing.
+pub(crate) fn columns_hint<S: AsRef<str>>(fields: &[S]) -> &'static str {
+    let mut hints = fields.iter().map(|f| separator_hint(f.as_ref()));
+    hints.find(|h| !h.is_empty()).unwrap_or("")
+}
+
+/// `1 value`, `2 values`.
+pub(crate) fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// How many of a line's fields are left without the empty ones at its end, which a spreadsheet
+/// writes for blank columns; at least `keep` (or all, when there are fewer).
+pub(crate) fn filled<S: AsRef<str>>(fields: &[S], keep: usize) -> usize {
+    let last = fields.iter().rposition(|f| !f.as_ref().trim().is_empty());
+    last.map_or(0, |k| k + 1).max(keep.min(fields.len()))
+}
+
+/// The refusal of a cell that cannot be a coordinate in the default mode, naming the file, the
+/// line and the column (all from 1), with `more` at its end; `None` for a finite number: a
+/// missing value and text (ledger F94, where XMALab reads 0), and infinite numbers (F52). It is
+/// [`EditError::Rejected`], which the window shows in a dialog.
+pub(crate) fn cell_refusal(
+    path: &Path,
+    line: usize,
+    column: usize,
+    field: &str,
+    more: &str,
+) -> Option<EditError> {
+    let cell = quoted_cell(field);
+    let at = format!("{}, line {line}, column {column}", path.display());
+    let what = match Cell::read(field) {
+        Cell::Number(v) if v.is_finite() => return None,
+        Cell::Number(_) => format!("{cell} is not a finite number"),
+        Cell::Missing => format!("the coordinate is missing ({cell})"),
+        Cell::Text => format!("{cell} is not a number{}", separator_hint(field)),
+    };
+    Some(EditError::Rejected(format!("{at}: {what}{more}")))
+}
+
+/// Refuses a line's coordinates when one of them cannot be used ([`cell_refusal`]).
+pub(crate) fn check_coordinates(
+    path: &Path,
+    line: usize,
+    fields: &[String],
+) -> Result<(), EditError> {
+    let refusal = fields
+        .iter()
+        .enumerate()
+        .find_map(|(k, field)| cell_refusal(path, line, k + 1, field, ""));
+    refusal.map_or(Ok(()), Err)
 }
 
 /// Point `i` of a references file: the name and the point.
@@ -1086,7 +1171,8 @@ fn file_order_message(body: usize, n: usize) -> String {
 /// optimised, initialised; then recompute and filter. Returns Console lines.
 ///
 /// Ported from core/RigidBody.cpp, RigidBody::setReferenceFromFile (`:2478-2563`). Errors:
-/// a file that cannot be read is [`EditError::Io`]; -1 (field counts not 3 per marker) and
+/// a file that cannot be read is [`EditError::Io`]; in the default mode a coordinate that is no
+/// finite number is refused ([`check_coordinates`]); -1 (field counts not 3 per marker) and
 /// -2 (best mean error above 100) are [`EditError::Rejected`] with the dialog's text.
 /// Nothing is changed on an error (the step is taken back).
 ///
@@ -1106,20 +1192,19 @@ pub(crate) fn set_reference_from_file(
     path: &Path,
 ) -> Result<Vec<String>, EditError> {
     let data = read_file(path)?;
-    let (names, coords) = read_reference_lines(&data);
+    let as_xmalab3 = doc.compat().nonfinite_imports_accepted;
+    let (names, coords, line) = read_reference_lines(&data, as_xmalab3);
     let n = doc.project.trials[trial].rigid_bodies[body]
         .marker_indices
         .len();
     if names.len() != 3 * n || coords.len() != 3 * n {
         return Err(EditError::Rejected(REFERENCE_FILE_MISMATCH.to_owned()));
     }
+    if !as_xmalab3 {
+        check_coordinates(path, line, &coords)?;
+    }
     let (file_names, file_points): (Vec<String>, Vec<Point3>) =
         (0..n).map(|i| reference_entry(&names, &coords, i)).unzip();
-    if !doc.compat().nonfinite_imports_accepted {
-        for p in &file_points {
-            finite_point(*p, path)?;
-        }
-    }
     let dst = doc.project.trials[trial].rigid_bodies[body]
         .reference_points
         .clone();
@@ -1279,70 +1364,126 @@ pub(crate) fn set_optimized(doc: &mut Document, trial: usize, body: usize, optim
 // Rigid body: virtual points
 // ---------------------------------------------------------------------------------------
 
-/// The fields of a file's second line (`littleHelper::safeGetline` twice, split at
-/// commas).
-fn second_line(data: &[u8]) -> Vec<String> {
-    let mut r = LineReader::new(data);
-    r.next_line();
-    let (line, _) = r.next_line();
-    split_commas(&qstring(line))
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
-}
-
-/// A point from the first three fields, or `Invalid` (the C++ reads past the list).
-fn point_of(fields: &[String], path: &Path) -> Result<Point3, EditError> {
-    if fields.len() < 3 {
+/// The point of a virtual point's reference file (x, y and z in its second line) and the
+/// line's fields. Fewer than three fields (the C++ reads past the list) are `Invalid`; in the
+/// default mode they are refused with a sentence for the user ([`check_virtual_reference`]), as
+/// are a line with a column before x and a coordinate that is no finite number
+/// ([`check_coordinates`]).
+fn read_virtual_reference(
+    path: &Path,
+    as_xmalab3: bool,
+) -> Result<(Point3, Vec<String>), EditError> {
+    let (names, mut fields, line) = read_reference_lines(&read_file(path)?, as_xmalab3);
+    if !as_xmalab3 {
+        fields.truncate(filled(&fields, 3));
+        check_coordinates(path, line, fields.get(..3).unwrap_or_default())?;
+        check_virtual_reference(path, line, &names, &fields)?;
+    } else if fields.len() < 3 {
         return Err(EditError::Invalid(format!(
             "{}: the second line must hold x, y and z",
             path.display()
         )));
     }
-    Ok(Point3::new(
+    let point = Point3::new(
         qt_to_double(&fields[0]),
         qt_to_double(&fields[1]),
         qt_to_double(&fields[2]),
-    ))
+    );
+    Ok((point, fields))
 }
 
-/// Ledger F52: `Invalid` naming the file's second line when a coordinate is NaN or
-/// infinite (`nan`, `inf`, which `QString::toDouble` reads).
-fn finite_point(p: Point3, path: &Path) -> Result<Point3, EditError> {
-    if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
-        Ok(p)
-    } else {
-        Err(EditError::Invalid(format!(
-            "{}, line 2: a coordinate is not a finite number",
-            path.display()
-        )))
+/// Ledger F95: refuses the values of a virtual point's reference file that are not x, y, z and
+/// the optional index of a rigid body (from 0, or -1; ledger A83). Row names or a number before
+/// x would be read as x: they are told by a last value that is no such index, or by four names
+/// of which the first is empty or the last ends in `z`.
+fn check_virtual_reference(
+    path: &Path,
+    line: usize,
+    names: &[String],
+    fields: &[String],
+) -> Result<(), EditError> {
+    const FORM: &str = "the second line must hold x, y and z, with no column before them";
+    let path = path.display();
+    let rejected = |text: String| Err(EditError::Rejected(format!("{path}, {text}; {FORM}")));
+    if !(3..=4).contains(&fields.len()) {
+        let text = count(filled(fields, 0), "value");
+        let hint = if fields.len() > 4 {
+            separator_hint(",")
+        } else {
+            columns_hint(fields)
+        };
+        return rejected(format!("line {line}: {text}{hint}"));
     }
+    let Some(index) = fields.get(3) else {
+        return Ok(());
+    };
+    if !index.trim().parse::<i32>().is_ok_and(|i| i >= -1) {
+        return rejected(format!(
+            "line {line}, column 4: {} is not the index of a rigid body",
+            quoted_cell(index)
+        ));
+    }
+    if let [first, _, _, last, ..] = names
+        && (first.trim().is_empty() || last.trim().to_lowercase().ends_with('z'))
+        && !last.trim().is_empty()
+    {
+        return rejected("line 1: four names".to_owned());
+    }
+    Ok(())
 }
 
-/// Ledger F52: the first line (1-based) of a virtual point's coordinate file whose row
-/// [`read_virtual_coordinates`] reads as a point with a NaN or infinite coordinate.
-pub(crate) fn virtual_coordinates_non_finite_line(data: &[u8]) -> Option<usize> {
-    let mut r = LineReader::new(data);
-    r.next_line();
-    let mut n = 1;
-    loop {
-        let (line, eof) = r.next_line();
-        if eof {
-            return None;
+/// [`read_virtual_coordinates`] for the default mode: a row with a missing value
+/// ([`Cell::Missing`], ledger F94) is a frame without a value; text, and a value that is not
+/// finite (F52), is refused ([`cell_refusal`]). So is a row that is not empty and does not hold
+/// three values, empty ones at its end aside (F95; XMALab leaves it out, which moves the later
+/// rows up a frame).
+fn read_virtual_coordinates_checked(
+    path: &Path,
+    data: &[u8],
+    n_frames: usize,
+) -> Result<Vec<Option<Point3>>, EditError> {
+    let mut coords = Vec::new();
+    for CsvRecord { line, fields } in CsvRecords::new(data).skip(1) {
+        if matches!(fields.as_slice(), [f] if f.trim().is_empty()) {
+            continue;
         }
-        n += 1;
-        let text = qstring(line);
-        let f = split_commas(&text);
-        if f.len() == 3 && !f.contains(&"NaN") && f.iter().any(|v| !qt_to_double(v).is_finite()) {
-            return Some(n);
+        let fields = &fields[..filled(&fields, 3)];
+        let &[x, y, z] = &fields.iter().map(|f| Cell::read(f)).collect::<Vec<_>>()[..] else {
+            let hint = match columns_hint(fields) {
+                "" if fields.len() > 3 => separator_hint(","),
+                hint => hint,
+            };
+            return Err(EditError::Rejected(format!(
+                "{}, line {line}: {}, where each frame's line must hold x, y and z and no other \
+                 column{hint}",
+                path.display(),
+                count(fields.len(), "value"),
+            )));
+        };
+        let missing = [x, y, z].contains(&Cell::Missing);
+        for (k, (cell, field)) in [x, y, z].iter().zip(fields).enumerate() {
+            if (*cell == Cell::Text || !missing)
+                && let Some(e) = cell_refusal(path, line, k + 1, field, "")
+            {
+                return Err(e);
+            }
         }
+        coords.push(match (x, y, z) {
+            (Cell::Number(x), Cell::Number(y), Cell::Number(z)) => Some(Point3::new(x, y, z)),
+            _ => None,
+        });
     }
+    if coords.len() < n_frames {
+        coords.resize(n_frames, None);
+    }
+    Ok(coords)
 }
 
 /// The per-frame coordinates of an animated virtual point: a header line, then `x,y,z` per
 /// frame; a line whose three fields include "NaN" is a frame without a value, lines with
 /// another number of fields are skipped (so later rows move up a frame); missing frames at
-/// the end, up to `n_frames`, have no value.
+/// the end, up to `n_frames`, have no value. For the XMALab 3 mode; the default mode reads
+/// the file with [`read_virtual_coordinates_checked`].
 ///
 /// Ported from core/RigidBody.cpp, RigidBody::addDummyPoint (`:1978-2010`).
 pub(crate) fn read_virtual_coordinates(data: &[u8], n_frames: usize) -> Vec<Option<Point3>> {
@@ -1415,12 +1556,8 @@ pub(crate) fn add_dummy_point(
     reference_file: &Path,
     source: &DummySource<'_>,
 ) -> Result<Vec<String>, EditError> {
-    let fields = second_line(&read_file(reference_file)?);
-    let reference = point_of(&fields, reference_file)?;
-    let refuse = !doc.compat().nonfinite_imports_accepted;
-    if refuse {
-        finite_point(reference, reference_file)?;
-    }
+    let as_xmalab3 = doc.compat().nonfinite_imports_accepted;
+    let (reference, fields) = read_virtual_reference(reference_file, as_xmalab3)?;
     let chosen: i64 = source.body.map_or(-1, |b| b as i64);
     let mut marker_id = chosen;
     let mut messages = Vec::new();
@@ -1464,14 +1601,11 @@ pub(crate) fn add_dummy_point(
         let coords = match source.coordinates {
             Some(p) => {
                 let data = read_file(p)?;
-                let coords = read_virtual_coordinates(&data, n_frames);
-                if refuse && let Some(line) = virtual_coordinates_non_finite_line(&data) {
-                    return Err(EditError::Invalid(format!(
-                        "{}, line {line}: a coordinate is not a finite number",
-                        p.display()
-                    )));
+                if as_xmalab3 {
+                    read_virtual_coordinates(&data, n_frames)
+                } else {
+                    read_virtual_coordinates_checked(p, &data, n_frames)?
                 }
-                coords
             }
             None => vec![None; n_frames],
         };
@@ -1492,10 +1626,7 @@ pub(crate) fn add_dummy_point(
                 driver + 1
             )));
         };
-        let point = point_of(&second_line(&read_file(path2)?), path2)?;
-        if refuse {
-            finite_point(point, path2)?;
-        }
+        let (point, _) = read_virtual_reference(path2, as_xmalab3)?;
         VirtualPointSource::OtherBody {
             body: driver,
             point,

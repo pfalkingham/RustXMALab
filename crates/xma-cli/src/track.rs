@@ -27,12 +27,13 @@ video files as the project stores them.
 Options:
       --start <frame>          The frame to track from (the frame on screen)
       --trial <n>              The trial [default: the project's active trial]
-      --kind <kind>            single (the --markers' first, \"single point\"), selected
+      --kind <kind>            single (the one of --markers, \"single point\"), selected
                                (\"selected points\"), all (\"all points\"), multi or
                                multi-selected (multi-camera tracking, new in this program;
                                see below) [default: all]
-      --markers <i,j,...>      The marker for single, the markers for selected and
-                               multi-selected
+      --markers <i,j,...>      The one marker for single, the markers for selected and
+                               multi-selected; refused with the kinds that track every
+                               marker (all, multi)
       --backward               Track backward (the Prev and Back buttons)
       --single                 One step (the Next or Prev button)
       --to <frame>             Continuous, stopping after the step that reaches <frame>;
@@ -40,7 +41,10 @@ Options:
                                [default: continuous to the trial's last or first frame]
       --cameras <i,j,...>      The cameras shown; hidden cameras are not tracked
                                [default: all]
-  -o, --output <out.xma>       Save the result there, as Save As does
+  -o, --output <out.xma>       Save the result there, as Save As does. A run that stops at
+                               a frame it cannot read saves what it tracked before it, and
+                               ends with 1. A name that cannot be written to, or a file that
+                               is read-only, is refused before the run
       --save-time <YYYY-MM-DDTHH:MM:SS>
                                Stamp the saved file with this time instead of now
       --quiet                  Print only the summary, not a line per step
@@ -65,7 +69,11 @@ that is lost is looked for again round the position its neighbours give, and acc
 when it keeps its distances to them; frames where it is not found stay undefined. The run
 reads only the points at and behind its start frame (whatever their status), the points it
 writes, and the points it may not overwrite (set by hand, and the others the existing kinds
-keep); never a stored 3D point, nor points of a hidden camera. For a marker the run has
+keep); never a stored 3D point, nor points of a hidden camera. With multi-selected, the
+points set by hand of the other markers are read too, as with multi: their dots (within
+same_dot of the point) are not given to a marker that does not touch them, and they help
+to find a lost marker; nothing else of those markers is read, and nothing of them is
+changed. For a marker the run has
 had, a point ahead that it may overwrite and does not find again is left as it is (and
 never read), unless the run's own points contradict it: its other cameras' points written
 at that frame triangulate with it to a reprojection error above max_reprojection_cap
@@ -107,6 +115,16 @@ about the same offset (within 2 px) from their predictions, longer than half the
 gate, every followed marker of that camera is searched for round its prediction moved by
 that offset (a sudden acceleration of the whole subject, or the first step of a run from
 one frame). consensus_shift=0 predicts each marker on its own, as before 11 December 2026.
+joined_shapes=1 (new 22 December 2026, on by default; parity ledger A235) follows a marker
+through a shape the detection joins with another marker's (two pins crossing in one camera):
+where the detected shape is at least join_ratio times the marker's mean size and reaches
+another marker of the run, its centre is not taken; the marker is placed where its picture
+correlates best (at least joined_min_correlation), and only with a point in another camera
+that agrees within max_reprojection_error. Such a point is less exact than a detected one,
+and where the other camera's lines through the joined markers nearly coincide it cannot tell
+them apart either. The picture is the last one from before the shapes joined;
+joined_refresh=R cuts it anew on the joined shape when the correlation falls below R (0:
+never). joined_shapes=0 takes the shape's centre or nothing, as before 22 December 2026.
 Parameters (--multi), with their defaults:
   max_reprojection_error=1.5  reprojection_factor=2.5  max_reprojection_cap=3
   gate=5  gate_hold=10  gate_growth=4  gate_max=24  max_gap=3  depth_gap=300
@@ -124,7 +142,8 @@ Parameters (--multi), with their defaults:
   overlap_decision=0.5  overlap_take=1  overlap_single_checked=0  keep_unconfirmed=1
   keep_dot_rule=1  split_touching=1  split_depth_ratio=0.35  split_rms_ratio=0.8
   split_min_apart=1.5  split_max_move=4  split_reach_widths=3  split_reach_margin=4
-  stat_links=1  distance_placement=1  consensus_shift=1
+  stat_links=1  distance_placement=1  consensus_shift=1  joined_shapes=1
+  join_ratio=1.6  joined_min_correlation=0.85  joined_refresh=0
 (pixels for distances; xma_vision::joint_tracking::MultiTrackParams documents each)
 ";
 
@@ -169,6 +188,19 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
         .transpose()?
         .unwrap_or_default();
     let kind_name = p.value("kind").unwrap_or("all");
+    // Markers that the kind would not look at.
+    let named = match kind_name {
+        "all" if p.has("markers") => Some(("tracks every marker", "selected")),
+        "multi" if p.has("markers") => Some(("tracks every marker", "multi-selected")),
+        "single" if markers.len() > 1 => Some(("tracks one marker", "selected")),
+        _ => None,
+    };
+    if let Some((what, other)) = named {
+        return Err(CliError::usage(format!(
+            "--markers {}: --kind {kind_name} {what}; for the markers named use --kind {other}",
+            p.value("markers").unwrap_or_default()
+        )));
+    }
     let kind = match kind_name {
         "multi" => TrackKind::Multi,
         "multi-selected" => {
@@ -265,6 +297,10 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
             TrackError::NotImplemented(_) => CliError::failed(e.to_string()),
         };
         let mut tracker = TrackRun::start(doc, request, params).map_err(to_cli)?;
+        if let Some(out) = p.value("output") {
+            xma_io::project_write::check_can_save(Path::new(out))
+                .map_err(|e| CliError::failed(format!("the output file '{out}': {e}")))?;
+        }
         let mut images = TrialSources::new(doc, trial).map_err(CliError::failed)?;
         let quiet = p.has("quiet");
         let mut tracked = 0usize;
@@ -273,6 +309,7 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
         let mut kept_older = 0usize;
         let mut removed_older = 0usize;
         let mut fitted_apart = 0usize;
+        let mut joined_shapes = 0usize;
         let t0 = std::time::Instant::now();
         doc.begin_step("Track Points");
         let mut from = start;
@@ -283,6 +320,7 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
             kept_older += r.kept_older;
             removed_older += r.removed_older;
             fitted_apart += r.fitted_apart;
+            joined_shapes += r.joined_shapes;
             if !quiet {
                 io.line(step_line(from, r));
                 for m in &r.messages {
@@ -300,6 +338,7 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
             kept_older += last.kept_older;
             removed_older += last.removed_older;
             fitted_apart += last.fitted_apart;
+            joined_shapes += last.joined_shapes;
             if !quiet {
                 io.line(step_line(from, &last));
                 for m in &last.messages {
@@ -336,6 +375,11 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
                 "{fitted_apart} points placed by fitting two touching dots apart"
             ));
         }
+        if joined_shapes > 0 {
+            io.line(format_args!(
+                "{joined_shapes} points placed by the marker's picture on a joined shape"
+            ));
+        }
         let t = doc.trial(trial);
         for (m, mk) in t.markers.iter().enumerate() {
             let per_camera: Vec<String> = mk
@@ -356,11 +400,18 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
                 per_camera.join(", ")
             ));
         }
-        if let Some(StopReason::Failed(t)) = tracker.finished() {
-            return Err(CliError::failed(t.clone()));
-        }
-
-        if let Some(out) = p.value("output") {
+        let failure = match tracker.finished() {
+            Some(StopReason::Failed(t)) => Some(format!(
+                "tracking stopped at frame {}: {t}",
+                tracker.frame() + 1
+            )),
+            _ => None,
+        };
+        let mut whole = Ok(());
+        // What was tracked before the run failed is kept, as the window keeps it.
+        if let Some(out) = p.value("output")
+            && (failure.is_none() || tracker.steps_done() > 0)
+        {
             let mut options = SaveOptions::default();
             if let Some(t) = save_time {
                 options.time = t;
@@ -373,8 +424,9 @@ pub fn run(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
                 report.path.display(),
                 report.entries
             ));
+            whole = crate::saved_whole(&report, doc.compat(), io);
         }
-        Ok(())
+        failure.map_or(whole, |t| Err(CliError::failed(t)))
     })
 }
 
@@ -451,6 +503,10 @@ fn set_multi_params(
             "stat_links" => p.stat_links = n()? != 0,
             "distance_placement" => p.distance_placement = n()? != 0,
             "consensus_shift" => p.consensus_shift = n()? != 0,
+            "joined_shapes" => p.joined_shapes = n()? != 0,
+            "join_ratio" => p.join_ratio = f()?,
+            "joined_min_correlation" => p.joined_min_correlation = f()?,
+            "joined_refresh" => p.joined_refresh = f()?,
             "single_gate" => p.single_gate = f()?,
             "single_max_frames" => p.single_max_frames = n()?,
             "single_ambiguity" => p.single_ambiguity = f()?,
@@ -495,6 +551,9 @@ fn step_line(from: usize, r: &StepReport) -> String {
     }
     if r.fitted_apart > 0 {
         line.push_str(&format!(", {} fitted apart", r.fitted_apart));
+    }
+    if r.joined_shapes > 0 {
+        line.push_str(&format!(", {} on a joined shape", r.joined_shapes));
     }
     line
 }

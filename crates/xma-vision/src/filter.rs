@@ -29,6 +29,10 @@
 //!    keep whatever the caller put there (the C++ markers use -1000, bodies keep the old
 //!    filtered values).
 //!
+//! That is how rigid-body poses are filtered in the XMALab 3 mode. By default step 3 is
+//! [`crate::pose_filter::filter_poses`] for them (ledger A234), with the same runs and the
+//! same filter.
+//!
 //! # Floating point
 //!
 //! Everything is `f64`, with the order of operations fixed by the C++ (coefficients) or by
@@ -608,7 +612,9 @@ pub fn filter_run(filter: &ButterworthLowPass, values: &[f64]) -> Vec<f64> {
 /// Ported from `Marker::filterMarker` / `Marker::filterData` and
 /// `RigidBody::filterTransformations` / `RigidBody::filterData` (pose mode), one component
 /// at a time; get `runs` from [`runs`] once and call this for x, y, z (or the six pose
-/// components). The caller applies [`can_filter`] first.
+/// components, as XMALab 3 filters a pose; by default poses go through
+/// [`crate::pose_filter::filter_poses`], ledger A234). The caller applies [`can_filter`]
+/// first.
 ///
 /// Misuse does not panic (parity ledger, item A209): a run that is reversed or does not lie
 /// inside both `values` and `out` is skipped, leaving `out` as it was for those frames; the

@@ -23,12 +23,14 @@ mod info;
 pub mod parity;
 mod portal_cmd;
 mod recompute;
+mod script_help;
 mod settings;
 mod track;
 mod undistort_cmd;
 
 use std::fmt;
 use std::io::Write;
+use std::path::Path;
 
 pub use settings::manifest_settings;
 
@@ -200,6 +202,51 @@ fn dispatch(args: &[String], io: &mut Io<'_>) -> Result<(), CliError> {
     }
 }
 
+/// How `xma edit` and `xma calibrate` end when `failed` of the script's `operations` were not
+/// applied; the others are, and are saved in `saved`.
+pub(crate) fn not_all_applied(failed: usize, operations: usize, saved: Option<&str>) -> CliError {
+    let mut text = format!("operations not applied: {failed} of {operations} (reasons above)");
+    if let Some(out) = saved {
+        text.push_str(&format!("; the others are saved in {out}"));
+    }
+    CliError::failed(text)
+}
+
+/// A script's `Save`: `doc` as `name` in `dir`, which is made when it is missing.
+pub(crate) fn save_in(
+    doc: &mut xma_engine::Document,
+    dir: &Path,
+    name: &str,
+    options: &xma_engine::SaveOptions,
+) -> Result<xma_engine::SaveReport, String> {
+    let target = dir.join(name);
+    std::fs::create_dir_all(dir)
+        .map_err(|e| e.to_string())
+        .and_then(|()| doc.save_as(&target, options).map_err(|e| e.to_string()))
+        .map_err(|e| format!("{}: {e}", target.display()))
+}
+
+/// Names on stderr each file of the project that a save could not store. In the default mode
+/// the command then ends with this error, although the project is written; the XMALab 3 mode
+/// loses what XMALab 3 loses and ends as before.
+pub(crate) fn saved_whole(
+    report: &xma_engine::SaveReport,
+    compat: xma_model::CppCompat,
+    io: &mut Io<'_>,
+) -> Result<(), CliError> {
+    let path = report.path.display();
+    for lost in &report.dropped {
+        io.note(format_args!("warning: not saved in {path}: {lost}"));
+    }
+    if report.dropped.is_empty() || compat == xma_model::CppCompat::XMALAB3 {
+        return Ok(());
+    }
+    Err(CliError::failed(format!(
+        "{path} is saved without {} of its files (named above)",
+        report.dropped.len()
+    )))
+}
+
 /// The compatibility mode `--xmalab3-compat` selects: [`xma_model::CppCompat::XMALAB3`],
 /// else the default (every known fault fixed).
 pub(crate) fn compat_mode(p: &args::Parsed) -> xma_model::CppCompat {
@@ -290,4 +337,42 @@ pub(crate) fn open_document(
     doc.set_path(path);
     doc.update_after_load();
     Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_save_that_lost_files_is_not_a_success() {
+        let run = |dropped: &[&str], compat| {
+            let report = xma_engine::SaveReport {
+                path: "out.xma".into(),
+                recomputed: Vec::new(),
+                entries: 3,
+                not_written: Vec::new(),
+                unused_extras: Vec::new(),
+                dropped: dropped.iter().map(|&d| d.to_owned()).collect(),
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut io = Io {
+                out: &mut out,
+                err: &mut err,
+            };
+            let end = saved_whole(&report, compat, &mut io).map_err(|e| (e.code, e.message));
+            assert!(out.is_empty());
+            (end, String::from_utf8(err).unwrap())
+        };
+        let (fixed, xmalab3) = (
+            xma_model::CppCompat::default(),
+            xma_model::CppCompat::XMALAB3,
+        );
+        assert_eq!(run(&[], fixed), (Ok(()), String::new()));
+        let lost = ["T/data/a.csv: a reason", "T/data/b.csv: another"];
+        let named = "warning: not saved in out.xma: T/data/a.csv: a reason\n\
+                     warning: not saved in out.xma: T/data/b.csv: another\n";
+        let end = "out.xma is saved without 2 of its files (named above)".to_owned();
+        assert_eq!(run(&lost, fixed), (Err((1, end)), named.to_owned()));
+        assert_eq!(run(&lost, xmalab3), (Ok(()), named.to_owned()));
+    }
 }

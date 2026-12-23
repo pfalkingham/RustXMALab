@@ -19,9 +19,18 @@
 //! 3. A gamma lookup table: `lut[i] = saturate_cast<uchar>(pow((float)(i / 255.0), gamma)
 //!    * 255.0f)`.
 //!
+//! Steps 2 and 3 are computed once for each of the 65536 pairs of a pixel and its blurred
+//! value and looked up per pixel (images of fewer pixels are computed directly): the same
+//! function gives the same values, so the image is the same.
+//!
 //! The settings are `VisualFilter_krad` (17), `VisualFilter_gsigma` (10),
 //! `VisualFilter_img_wt` (3.6), `VisualFilter_blur_wt` (-2.9) and `VisualFilter_gamma`
 //! (0.4), read as `float` (`core/Settings.cpp`).
+//!
+//! The `strength` is not in XMALab: the value shown is `pixel + strength * (filtered -
+//! pixel)`, rounded half to even, where `filtered` is the result of step 3. At 1 that is
+//! the filtered value itself, so the comparison below holds for it; at 0 it is the image as
+//! given.
 //!
 //! The Gaussian kernel is computed in `f64` with the platform's `exp` where OpenCV uses its
 //! software `softdouble`; the kernel is then rounded to multiples of 1/256, so a difference
@@ -45,6 +54,9 @@ pub struct VisualFilter {
     pub blur_wt: f32,
     /// `VisualFilter_gamma`.
     pub gamma: f32,
+    /// How much of the filter is applied: 0 (the image as given) to 1 (the filter as set).
+    /// Not in XMALab. Read through [`VisualFilter::strength`], which keeps it in range.
+    pub strength: f32,
 }
 
 impl Default for VisualFilter {
@@ -56,11 +68,22 @@ impl Default for VisualFilter {
             img_wt: 3.6,
             blur_wt: -2.9,
             gamma: 0.4,
+            strength: 1.0,
         }
     }
 }
 
 impl VisualFilter {
+    /// The strength as it is applied: kept within 0 to 1; one that is not a number is 1.
+    #[must_use]
+    pub fn strength(&self) -> f32 {
+        if self.strength.is_nan() {
+            1.0
+        } else {
+            self.strength.clamp(0.0, 1.0)
+        }
+    }
+
     /// Filters an 8-bit grey image of `width × height` pixels.
     ///
     /// Ported from `processing/FilterImage.cpp`, `FilterImage::run`. XMALab's dialog keeps
@@ -68,23 +91,61 @@ impl VisualFilter {
     /// radius below 0 is 0 (no blur) and one above [`MAX_KRAD`] is [`MAX_KRAD`] (parity
     /// ledger U164). Non-finite weights, sigma or gamma give a defined image (OpenCV's
     /// saturating casts); they cannot be entered in the dialog.
+    ///
+    /// The result is mixed with `src` by [`VisualFilter::strength`].
     #[must_use]
     pub fn apply(&self, src: &[u8], width: usize, height: usize) -> Vec<u8> {
+        let strength = self.strength();
+        if strength <= 0.0 {
+            assert_eq!(src.len(), width * height, "image size");
+            return src.to_vec();
+        }
         let k = (2 * self.krad.clamp(0, MAX_KRAD) + 1) as usize;
         let blur = gaussian_blur_u8(src, width, height, k, f64::from(self.gsigma));
-        let mut out = add_weighted_u8(
-            src,
-            f64::from(self.img_wt),
-            &blur,
-            f64::from(self.blur_wt),
-            0.0,
-        );
+        let (al, be) = (f64::from(self.img_wt), f64::from(self.blur_wt));
         let lut = gamma_lut(self.gamma);
-        for v in &mut out {
-            *v = lut[*v as usize];
+        if src.len() < PAIRS {
+            let mut out = add_weighted_u8(src, al, &blur, be, 0.0);
+            for (v, &x) in out.iter_mut().zip(src) {
+                *v = mix(x, lut[usize::from(*v)], strength);
+            }
+            return out;
         }
-        out
+        // An output pixel depends only on the pixel and its blurred value, 256 x 256 pairs:
+        // the same arithmetic once per pair, then looked up. (Without the FMA instruction,
+        // which a program for every x86-64 machine cannot assume, each fused
+        // multiply-add is a slow library call.)
+        let pairs = pair_table(al, be, &lut, strength);
+        src.iter()
+            .zip(&blur)
+            .map(|(&x, &y)| pairs[usize::from(x) << 8 | usize::from(y)])
+            .collect()
     }
+}
+
+/// The number of pairs of two 8-bit values.
+const PAIRS: usize = 1 << 16;
+
+/// The filtered value of every pair of a pixel and its blurred value: entry
+/// `pixel << 8 | blurred` is [`add_weighted_u8`] of the two (with a third weight of 0)
+/// passed through the gamma table `lut`, mixed with the pixel by `strength` ([`mix`]).
+fn pair_table(img_wt: f64, blur_wt: f64, lut: &[u8; 256], strength: f32) -> Box<[u8; PAIRS]> {
+    let mut table = Box::new([0u8; PAIRS]);
+    let blurred: [u8; 256] = std::array::from_fn(|y| y as u8);
+    for (x, row) in table.as_chunks_mut::<256>().0.iter_mut().enumerate() {
+        let sums = add_weighted_u8(&[x as u8; 256], img_wt, &blurred, blur_wt, 0.0);
+        for (v, s) in row.iter_mut().zip(sums) {
+            *v = mix(x as u8, lut[usize::from(s)], strength);
+        }
+    }
+    table
+}
+
+/// `pixel + strength * (filtered - pixel)`, rounded half to even; `strength` is within 0 to
+/// 1, so the result lies between the two.
+fn mix(pixel: u8, filtered: u8, strength: f32) -> u8 {
+    let p = f32::from(pixel);
+    (p + strength * (f32::from(filtered) - p)).round_ties_even() as u8
 }
 
 pub use crate::imgproc::blur::{gaussian_kernel, gaussian_kernel_fixed};
@@ -186,6 +247,7 @@ mod tests {
                     img_wt: v,
                     blur_wt: -v,
                     gamma: v,
+                    strength: v,
                 };
                 assert_eq!(f.apply(&src, 23, 17).len(), src.len());
             }

@@ -198,15 +198,16 @@ fn lists_disagree(p: &mut Parts) -> bool {
     flag
 }
 
-fn fixtures() -> Vec<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+/// Every AVI fixture; `None` in a checkout without them.
+fn fixtures() -> Option<Vec<PathBuf>> {
+    let dir = crate::test_data()?;
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "avi"))
         .collect();
     v.sort();
-    v
+    Some(v)
 }
 
 /// Every AVI of the reference video datasets (the folders next to `video_avi_raw`'s) and the
@@ -514,8 +515,11 @@ fn compare(
 /// search for frames after the last indexed one costs on each (chunk headers read).
 #[test]
 fn review14c_intact_files_read_as_before() {
+    let Some(fixtures) = fixtures() else {
+        return;
+    };
     let mut n = 0;
-    let files: Vec<PathBuf> = fixtures().into_iter().chain(references()).collect();
+    let files: Vec<PathBuf> = fixtures.into_iter().chain(references()).collect();
     for path in &files {
         let Some(mut p) = parts(path) else {
             println!("{}: not a RIFF AVI with a video stream", path.display());
@@ -600,7 +604,10 @@ fn damaged_run(sources: &[(PathBuf, usize, usize)]) {
 /// Damaged variants of every AVI fixture.
 #[test]
 fn review14c_damaged_fixtures_scan_as_before_or_as_explained() {
-    let mut sources: Vec<(PathBuf, usize, usize)> = fixtures()
+    let Some(fixtures) = fixtures() else {
+        return;
+    };
+    let mut sources: Vec<(PathBuf, usize, usize)> = fixtures
         .into_iter()
         .filter(|p| parts(p).is_some())
         .map(|p| (p, usize::MAX, 64))
@@ -626,6 +633,9 @@ fn review14c_damaged_fixtures_scan_as_before_or_as_explained() {
 /// the headers and the first frames).
 #[test]
 fn review14c_damaged_references_scan_as_before_or_as_explained() {
+    if crate::test_data().is_none() {
+        return;
+    }
     let sources: Vec<(PathBuf, usize, usize)> = references()
         .into_iter()
         .filter(|p| parts(p).is_some())

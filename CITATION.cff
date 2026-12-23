@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you publish research done with RustXMALab, please cite the validation paper of the original XMALab, given below."
 title: RustXMALab
 type: software
-version: 0.1.0
+version: 0.2.0
 license: GPL-3.0-only
 repository-code: "https://github.com/pfalkingham/RustXMALab"
 authors:

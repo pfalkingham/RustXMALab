@@ -15,8 +15,6 @@
 //! built against an older FFmpeg ignores the frame's colour tags and can differ
 //! on tagged colour video (proposed ledger row V9).
 
-use std::ffi::OsString;
-
 use super::probe::FrameIndex;
 use crate::GreyWeights;
 use crate::convert::gray_of;
@@ -117,28 +115,24 @@ fn full_range(index: &FrameIndex) -> bool {
     index.pix_fmt.starts_with("yuvj") || index.color_range == "pc"
 }
 
-/// The output arguments of the ffmpeg command and the matching work in Rust.
+/// The filter and the pixel format of the ffmpeg command and the matching work in Rust.
 pub(crate) fn plan(
     index: &FrameIndex,
     mode: GreyConversion,
     weights: GreyWeights,
-) -> (Vec<OsString>, Post) {
-    let s = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+) -> (&'static str, &'static str, Post) {
     if mode == GreyConversion::Luma && is_8bit_yuv(&index.pix_fmt) {
         let full = full_range(index);
         return (
-            s(&["-vf", "extractplanes=y", "-pix_fmt", "gray"]),
+            "extractplanes=y",
+            "gray",
             Post::Lut(Box::new(luma_table(full))),
         );
     }
     // As OpenCV: bicubic, colour range and matrix from the frame.
     (
-        s(&[
-            "-vf",
-            "scale=flags=bicubic,format=bgr24",
-            "-pix_fmt",
-            "bgr24",
-        ]),
+        "scale=flags=bicubic,format=bgr24",
+        "bgr24",
         Post::Bgr(weights),
     )
 }
